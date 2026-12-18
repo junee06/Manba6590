@@ -8,8 +8,6 @@ BRANCH=$3
 paths=()
 if [[ "$MODE" == metadata ]]; then
   paths=(data/metadata data/weebcentral)
-elif [[ "$SOURCE" == mangaball ]]; then
-  paths=(data/catalog.json data/genre-catalog.json data/titles)
 else
   paths=("data/$SOURCE")
 fi

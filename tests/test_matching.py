@@ -59,7 +59,7 @@ class MatchTests(unittest.TestCase):
                 return None
 
         mapper = Mapper(None, Path("."), {})
-        result = mapper.map({**self.title, "source": "mangaball", "id": "test", "url": "",
+        result = mapper.map({**self.title, "source": "mangadot", "id": "test", "url": "",
                              "links": {"mangabaka": "1", "kitsu": "3"}})
         self.assertEqual(result["providers"]["mangabaka"]["status"], "conflict")
         self.assertEqual(result["providers"]["anilist"]["status"], "unmatched")
@@ -67,7 +67,7 @@ class MatchTests(unittest.TestCase):
     def test_do_not_join_titles_with_disagreeing_provider_ids(self):
         with tempfile.TemporaryDirectory() as directory:
             data = Path(directory)
-            for source, identifier, kitsu in (("mangaball", "ball", "12"), ("weebcentral", "weeb", "34")):
+            for source, identifier, kitsu in (("mangadot", "dot", "12"), ("weebcentral", "weeb", "34")):
                 write_json(mapping_path(data, source, identifier), {
                     "match_version": MATCH_VERSION,
                     "title": {"id": identifier},
@@ -87,7 +87,7 @@ class MatchTests(unittest.TestCase):
             data = Path(directory)
             title = {"names": ["One Piece"]}
             for source, identifier, crosswalk in (
-                ("mangaball", "ball", native_id.lower()),
+                ("mangadot", "dot", native_id.lower()),
                 ("weebcentral", native_id, native_id),
             ):
                 write_json(mapping_path(data, source, identifier), {

@@ -13,7 +13,7 @@ from providers import ATTRIBUTION, Api, anilist_lookup, names, summary
 from scrape import read_json, write_json
 
 PROVIDERS = ("mangabaka", "kitsu", "mangaupdates")
-READING_SOURCES = ("mangaball", "weebcentral", "mangadex", "manganato")
+READING_SOURCES = ("mangadot", "mangahub", "weebcentral", "mangadex", "manganato")
 MATCH_VERSION = 4
 FORMAT = {"manga", "manhwa", "manhua", "novel", "oneshot", "doujinshi", "oel", "comic"}
 COUNTRY_FORMAT = {"japan": "manga", "south korea": "manhwa", "china": "manhua"}
@@ -113,6 +113,7 @@ def external_ids(values):
         "comix": r"https?://(?:www\.)?comix\.(?:li|st|ws)/title/([a-z0-9]+)(?=[-/?#]|$)",
         "manganato": r"https?://(?:www\.)?manganato\.gg/manga/([a-z0-9-]+)(?=[/?#]|$)",
         "weebcentral": r"https?://(?:www\.)?weebcentral\.com/series/([a-z0-9]{26})(?=[/?#]|$)",
+        "mangadot": r"https?://(?:www\.)?mangadot\.net/manga/(\d+)(?=[/?#]|$)",
     }
     found = {}
     for provider, pattern in patterns.items():
@@ -430,9 +431,7 @@ def enrich(args):
     overrides = read_json(args.overrides, {}) if args.overrides else {}
     enrichment = Enrichment(api, data, overrides)
     weeb = None
-    selected = READING_SOURCES if args.source == "all" else (
-        ("mangaball", "weebcentral") if args.source == "both" else (args.source,)
-    )
+    selected = READING_SOURCES if args.source == "all" else (args.source,)
     live_weeb = "weebcentral" in selected and (args.weeb_latest_offset is not None or args.weeb_start_offset is not None)
     if live_weeb:
         try:
@@ -444,9 +443,7 @@ def enrich(args):
         weeb = WeebCentral(api)
     streams = []
     for source in selected:
-        if source == "mangaball":
-            streams.append(mangaball_titles(data, wanted))
-        elif source == "weebcentral" and weeb:
+        if source == "weebcentral" and weeb:
             streams.append(weeb_titles(weeb, data, wanted, deadline, args.weeb_start_offset or 0, args.weeb_latest_offset))
         else:
             streams.append(saved_source_titles(data, source, wanted))
@@ -491,7 +488,7 @@ def enrich(args):
 def main():
     parser = argparse.ArgumentParser(description="Map all reading-source catalogs to manga metadata providers.")
     parser.add_argument("--data", type=Path, default=Path("data"))
-    parser.add_argument("--source", choices=("both", "all", *READING_SOURCES), default="all")
+    parser.add_argument("--source", choices=("all", *READING_SOURCES), default="all")
     discovery = parser.add_mutually_exclusive_group()
     discovery.add_argument("--weeb-start-offset", type=int, help="Discover titles from this WeebCentral search offset.")
     discovery.add_argument("--weeb-latest-offset", type=int, help="Refresh titles from one latest-updates fragment.")
@@ -505,11 +502,11 @@ def main():
     args = parser.parse_args()
     if args.limit < 0 or args.max_minutes <= 0 or any(not re.fullmatch(r"[A-Za-z0-9_.-]+", identifier) or identifier in {".", ".."} for identifier in args.id):
         parser.error("Use valid title IDs, a nonnegative limit, and a positive time budget.")
-    if args.id and args.source in {"both", "all"}:
+    if args.id and args.source == "all":
         parser.error("--id requires a single --source.")
     if (args.weeb_start_offset is not None and args.weeb_start_offset < 0) or (args.weeb_latest_offset is not None and args.weeb_latest_offset < 0):
         parser.error("WeebCentral offsets must be nonnegative.")
-    if (args.weeb_start_offset is not None or args.weeb_latest_offset is not None) and (args.id or args.source not in {"weebcentral", "both", "all"}):
+    if (args.weeb_start_offset is not None or args.weeb_latest_offset is not None) and (args.id or args.source not in {"weebcentral", "all"}):
         parser.error("WeebCentral offsets require WeebCentral discovery without --id.")
     try:
         if args.anilist_id is not None:

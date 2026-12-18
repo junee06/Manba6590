@@ -14,14 +14,15 @@ on:
           - metadata
           - chapters
           - pages
-          - genre_discovery
+          - probe
         default: catalog
       source:
         description: Active reading source
         type: choice
         options:
           - all
-          - mangaball
+          - mangadot
+          - mangahub
           - weebcentral
           - mangadex
           - manganato
@@ -33,7 +34,7 @@ on:
         description: Maximum records or catalog pages per worker (0 for unlimited)
         default: '0'
       refresh:
-        description: Restart catalog discovery, refresh metadata, or revisit non-MangaBall details
+        description: Restart catalog discovery, refresh metadata, or revisit title details
         type: boolean
         default: false
       weeb_latest_offset:
@@ -76,15 +77,15 @@ jobs:
           SCHEDULED: ${{ github.event_name == 'schedule' }}
         run: |
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
-          if [[ "$MODE" == genre_discovery ]]; then
-            sources='["mangaball"]'
+          if [[ "$MODE" == probe && "$SOURCE" == all ]]; then
+            sources='["mangadot","mangahub"]'
           elif [[ "$MODE" == catalog && "$SOURCE" == all && "$REFRESH" != true ]]; then
             args=(--pending)
             if [[ "$SCHEDULED" == true ]]; then args+=(--include-paused); fi
             pending=$(python src/catalog_status.py "${args[@]}")
             sources=$(python -c 'import json,sys; print(json.dumps(sys.argv[1].split()))' "$pending")
           elif [[ "$MODE" != metadata && "$SOURCE" == all ]]; then
-            sources='["mangaball","weebcentral","mangadex","manganato"]'
+            sources='["mangadot","mangahub","weebcentral","mangadex","manganato"]'
           else
             sources="[\"$SOURCE\"]"
           fi
@@ -124,25 +125,17 @@ jobs:
             echo 'max_minutes must be between 1 and 330' >&2
             exit 1
           fi
-          if [[ "$SOURCE" != mangaball && "$MODE" != metadata ]] || [[ "$MODE" == metadata && -n "$WEEB_LATEST_OFFSET" ]]; then
+          if [[ "$MODE" != metadata || -n "$WEEB_LATEST_OFFSET" ]]; then
             python -m pip install -r requirements.txt
           fi
           run_stage() {
             local run_minutes="$1"
             local args=(--max-minutes "$run_minutes" --limit "$LIMIT")
-            if [[ "$REFRESH" == true && ( "$MODE" == catalog || "$MODE" == metadata || ( "$MODE" == details && "$SOURCE" != mangaball ) ) ]]; then args+=(--refresh); fi
+            if [[ "$REFRESH" == true && ( "$MODE" == catalog || "$MODE" == metadata || "$MODE" == details ) ]]; then args+=(--refresh); fi
             if [[ "$MODE" == metadata ]]; then
               if [[ -n "$WEEB_LATEST_OFFSET" ]]; then args+=(--weeb-latest-offset "$WEEB_LATEST_OFFSET"); fi
               if [[ -f mapping-overrides.json ]]; then args+=(--overrides mapping-overrides.json); fi
               python src/enrich.py --source "$SOURCE" "${args[@]}"
-            elif [[ "$SOURCE" == mangaball ]]; then
-              case "$MODE" in
-                catalog) args+=(--catalog-only) ;;
-                details) args+=(--titles-only) ;;
-                chapters) args+=(--chapters-only) ;;
-                genre_discovery) args+=(--discover-genres) ;;
-              esac
-              python src/scrape.py "${args[@]}"
             else
               python src/reader_sources.py --source "$SOURCE" --stage "$MODE" "${args[@]}"
             fi

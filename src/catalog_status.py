@@ -5,7 +5,7 @@ from pathlib import Path
 
 from scrape import read_json
 
-SOURCES = ("mangaball", "weebcentral", "mangadex", "manganato")
+SOURCES = ("mangadot", "mangahub", "weebcentral", "mangadex", "manganato")
 
 
 def catalog_status(data, source):
@@ -26,6 +26,7 @@ def catalog_status(data, source):
     return {"count": len(state.get("titles", {})), "expected": state.get("reported_total") or state.get("sitemap_total"),
             "complete": bool(state.get("complete")), "paused": bool(state.get("last_error")) and not state.get("complete"),
             "error": state.get("last_error"),
+            "coverage_gap": state.get("coverage_gap"),
             "cursor": state.get("cursor", state.get("offset", state.get("shard")))}
 
 

@@ -15,9 +15,10 @@ from bs4 import BeautifulSoup
 from providers import Api, names
 from scrape import read_json, write_json
 from weebcentral import WeebCentral, site_link
+import dot_hub
 
 # Comix and ComicK adapters remain available for future use, but are not active crawl targets.
-SOURCES = ("mangadex", "manganato", "weebcentral")
+SOURCES = ("mangadex", "manganato", "weebcentral", *dot_hub.SOURCES)
 MD = "https://api.mangadex.org"
 COMICK = "https://api.comick.dev"
 NATO = "https://www.manganato.gg"
@@ -110,6 +111,109 @@ def source_record(identifier, title, url, *, details, aliases=(), kind=None, yea
     return dict(id=checked_id(identifier), title=title, url=url, alternateTitles=localized(list(aliases)),
                 type=kind, year=year, author=author, externalLinks=links_from(links),
                 providerIds=provider_ids(links), details=details, **fields)
+
+
+def decoded_names(value):
+    if isinstance(value, str) and value.startswith("["):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            pass
+    return value
+
+
+def dot_record(raw):
+    identifier = dot_hub.native_id(raw["id"])
+    links = {key: raw.get(field) for key, field in (("al", "anilist_id"), ("mal", "mal_id"), ("mb", "mangabaka_id"),
+             ("kt", "kitsu_id"), ("mu", "mangaupdates_id"), ("md", "mangadex_id"))}
+    row = source_record(identifier, raw.get("title"), f"{dot_hub.DOT}/manga/{identifier}", details=raw,
+                        aliases=[raw.get("title_romanized"), raw.get("title_native"), raw.get("alt_titles")],
+                        kind=COUNTRIES.get(str(raw.get("country_of_origin") or "").lower()), year=raw.get("year"),
+                        author=decoded_names(raw.get("authors")), links=links, synopsis=raw.get("description"),
+                        artist=decoded_names(raw.get("artists")), status=raw.get("status"), genres=raw.get("genres"),
+                        coverNormal=raw.get("photo"))
+    row["externalLinks"] = links_from(raw.get("source_url"))
+    return row
+
+
+def hub_record(raw):
+    identifier = dot_hub.native_id(raw["id"])
+    name = dot_hub.slug(raw["slug"])
+    record = source_record(identifier, raw.get("title"), f"{dot_hub.HUB}/manga/{name}", details=raw,
+                           aliases=[raw.get("alternativeTitle")], author=decoded_names(raw.get("author")),
+                           artist=decoded_names(raw.get("artist")), genres=raw.get("genres"),
+                           synopsis=raw.get("description"), status=raw.get("status"), coverNormal=raw.get("image"))
+    if isinstance(raw.get("chapters"), list):
+        record["chapters"] = hub_chapters(raw, record)
+        record["chapterScan"] = {"cursor": None, "complete": True}
+        record["chapterCoverage"] = "api"
+    return record
+
+
+def hub_chapters(raw, record):
+    name = dot_hub.slug(raw["slug"])
+    rows = []
+    for chapter in raw["chapters"]:
+        number = chapter["number"]
+        chapter_slug = chapter.get("slug") or f"chapter-{number}"
+        if not isinstance(chapter_slug, str) or not re.fullmatch(r"chapter--?\d+(?:\.\d+)?", chapter_slug):
+            chapter_slug = f"chapter-{number}"
+        if not re.fullmatch(r"chapter--?\d+(?:\.\d+)?", chapter_slug):
+            raise ValueError("Invalid MangaHub chapter route")
+        url = f"{dot_hub.HUB}/chapter/{name}/{chapter_slug}"
+        details = {**chapter, "manga_id": record["id"], "manga_slug": name}
+        rows.append(chapter_row(dot_hub.native_id(chapter["id"]), url, details, number, chapter.get("title"), chapter.get("date")))
+    return rows
+
+
+def catalog_dot_hub(api, source, data, deadline, limit, refresh):
+    path = data / source / "catalog.json"
+    state = read_json(path, {"titles": {}, "cursor": {}, "complete": False})
+    if refresh:
+        state.update(cursor={}, complete=False)
+        state.pop("last_error", None)
+        write_json(path, state)
+    count = 0
+    while not state["complete"] and time.monotonic() < deadline and (not limit or count < limit):
+        cursor = state["cursor"] or {}
+        try:
+            rows, next_cursor, total = dot_hub.catalog_page(api, source, cursor)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            state["last_error"] = str(error)
+            write_json(path, state)
+            raise
+        rejected = []
+        for index, raw in enumerate(rows):
+            try:
+                row = dot_record(raw) if source == "mangadot" else hub_record(raw)
+            except (ValueError, KeyError, TypeError, AttributeError) as error:
+                rejected.append({"index": index, "error": str(error), "row": raw})
+                continue
+            identifier = row["id"]
+            state["titles"][identifier] = row["url"]
+            target = title_file(data, source, identifier)
+            previous = read_json(target, {})
+            if previous.get("detailGeneration", -1) >= 0:
+                previous["catalogDetails"] = raw
+                write_json(target, previous)
+            elif row.get("title"):
+                row["detailGeneration"] = -1
+                save_title(data, source, row)
+            else:
+                write_json(target, {**previous, **row, "detailGeneration": -1, "availability": "retry"})
+        if rejected:
+            index = cursor.get("page", cursor.get("offset", 0))
+            write_json(data / source / "rejected" / f"{index}.json", rejected)
+            print(f"{source}: {len(rejected)} malformed catalog rows retained for review", flush=True)
+        if source == "mangahub" and next_cursor is None and len(state["titles"]) < total and cursor.get("mode", "ALPHABET") == "ALPHABET":
+            next_cursor = {"offset": 0, "mode": "POPULAR"}
+            print("MangaHub: reconciling missing catalog IDs in popularity order", flush=True)
+        state.update(cursor=next_cursor, complete=next_cursor is None, reported_total=total,
+                     coverage_gap=max(0, total - len(state["titles"])))
+        state.pop("last_error", None)
+        write_json(path, state)
+        count += 1
+        print(f"{source} catalog: {len(state['titles'])} unique title IDs; next {next_cursor}", flush=True)
 
 
 def mangadex_record(row):
@@ -398,7 +502,7 @@ def catalog_details(api, source, data, deadline, limit, wanted, refresh=False):
             return
         path = title_file(data, source, identifier)
         existing = read_json(path, {})
-        if (existing.get("title") or existing.get("availability") == "unavailable") and existing.get("detailGeneration", 0) == generation:
+        if (existing.get("title") or existing.get("availability") == "unavailable") and existing.get("detailGeneration", 0) == generation and existing.get("availability") != "retry":
             continue
         try:
             if source == "mangadex":
@@ -407,6 +511,10 @@ def catalog_details(api, source, data, deadline, limit, wanted, refresh=False):
                 row = mangadex_record(response["data"])
             elif source == "weebcentral":
                 row = WeebCentral(api).detail(identifier)
+            elif source == "mangadot":
+                row = dot_record(dot_hub.dot_detail(api, identifier))
+            elif source == "mangahub":
+                row = hub_record(dot_hub.hub_detail(api, identifier, url))
             else:
                 row = manganato_record(api, url, identifier)
             row.update(detailGeneration=generation, availability="available")
@@ -432,6 +540,18 @@ def chapter_row(identifier, url, details, number=None, name=None, date=None, lan
 
 def chapter_page(api, source, record, cursor):
     identifier = record["id"]
+    if source == "mangadot":
+        rows = []
+        for raw in dot_hub.dot_chapters(api, identifier):
+            native = dot_hub.native_id(raw["id"])
+            kind = checked_id(raw["source"])
+            url = f"{dot_hub.DOT}/chapter/{native}?source={quote(kind, safe='')}"
+            rows.append(chapter_row(f"{kind}--{native}", url, {**raw, "manga_id": identifier},
+                                    raw.get("chapter_number"), raw.get("chapter_title"), raw.get("date_added"), raw.get("language")))
+        return rows, None, "api"
+    if source == "mangahub":
+        raw = dot_hub.hub_detail(api, identifier, record["url"])
+        return hub_chapters(raw, record), None, "api"
     if source == "mangadex":
         try:
             rows, next_cursor, _ = mangadex_page(api, f"/manga/{identifier}/feed", cursor, 500, ["scanlation_group"])
@@ -513,6 +633,10 @@ def catalog_chapters(api, source, data, deadline, limit, wanted):
 
 def page_manifest(api, source, chapter, *, resolve_dex=False):
     identifier = chapter["id"]
+    if source == "mangadot":
+        return dot_hub.dot_reader(api, chapter)
+    if source == "mangahub":
+        return dot_hub.hub_reader(api, chapter)
     if source == "mangadex":
         resolver = f"{MD}/at-home/server/{identifier}"
         external = chapter.get("details", {}).get("attributes", {}).get("externalUrl")
@@ -593,10 +717,48 @@ def catalog_readers(api, source, data, deadline, limit, wanted, chapter_id):
         raise RuntimeError("Chapter was not found in saved title records")
 
 
+def probe_new_source(api, source, data):
+    """Check each public endpoint from the current worker with no catalog reset."""
+    if source not in dot_hub.SOURCES:
+        raise ValueError("The connectivity probe supports MangaDot and MangaHub")
+    results = {}
+
+    def check(name, action):
+        try:
+            result = action()
+            if result.get("rows", 1) <= 0 or result.get("pages", 1) <= 0:
+                raise RuntimeError("Probe returned no rows or page references")
+            results[name] = {"ok": True, **result}
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            results[name] = {"ok": False, "error": str(error), "http_status": getattr(error, "code", None)}
+        print(f"{source} probe {name}: {results[name]}", flush=True)
+
+    check("catalog", lambda: {"rows": len(dot_hub.catalog_page(api, source, {})[0])})
+    if source == "mangadot":
+        identifier = "504"
+        url = f"{dot_hub.DOT}/manga/{identifier}"
+        chapter = chapter_row("user--3583947", f"{dot_hub.DOT}/chapter/3583947?source=user",
+                              {"id": 3583947, "source": "user", "manga_id": identifier})
+        check("details", lambda: {"title_id": dot_record(dot_hub.dot_detail(api, identifier))["id"]})
+    else:
+        identifier = "81200"
+        name = "i-the-horse-keeper-of-the-heavenly-horses"
+        url = f"{dot_hub.HUB}/manga/{name}"
+        chapter = chapter_row("2674963", f"{dot_hub.HUB}/chapter/{name}/chapter-15",
+                              {"manga_id": identifier, "manga_slug": name}, 15)
+        check("details", lambda: {"title_id": hub_record(dot_hub.hub_detail(api, identifier, url))["id"]})
+    check("chapters", lambda: {"rows": len(chapter_page(api, source, {"id": identifier, "url": url}, {})[0])})
+    check("reader", lambda: {"pages": len(page_manifest(api, source, chapter)["pages"])})
+    write_json(data / source / "probe.json", {"source": source, "results": results,
+                                             "all_ok": all(result["ok"] for result in results.values())})
+    if not all(result["ok"] for result in results.values()):
+        raise RuntimeError(f"{source} hosted connectivity probe had failures")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", choices=SOURCES, required=True)
-    parser.add_argument("--stage", choices=("catalog", "details", "chapters", "pages"), default="catalog")
+    parser.add_argument("--stage", choices=("catalog", "details", "chapters", "pages", "probe"), default="catalog")
     parser.add_argument("--data", type=Path, default=Path("data"))
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--max-minutes", type=int, default=90)
@@ -611,11 +773,15 @@ def main():
     api = Api()
     deadline = time.monotonic() + args.max_minutes * 60
     try:
-        if args.stage == "catalog":
+        if args.stage == "probe":
+            probe_new_source(api, args.source, args.data)
+        elif args.stage == "catalog":
             if args.source == "mangadex":
                 catalog_dex(api, args.data, deadline, args.limit, args.refresh)
             elif args.source == "weebcentral":
                 catalog_weeb(api, args.data, deadline, args.limit, args.refresh)
+            elif args.source in dot_hub.SOURCES:
+                catalog_dot_hub(api, args.source, args.data, deadline, args.limit, args.refresh)
             else:
                 catalog_sitemap(api, args.source, args.data, deadline, args.limit, args.refresh)
         elif args.stage == "details":

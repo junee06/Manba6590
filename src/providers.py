@@ -18,6 +18,8 @@ ATTRIBUTION = {
     "anilist": "https://anilist.co",
     "mangadex": "https://mangadex.org",
     "mangaball": "https://mangaball.net",
+    "mangadot": "https://mangadot.net",
+    "mangahub": "https://mangahub.io",
     "weebcentral": "https://weebcentral.com",
     "comix": "https://comix.li",
     "comick": "https://comick.dev",
@@ -40,10 +42,12 @@ class Api:
     def __init__(self):
         self.next_request = 0
 
-    def request(self, url, *, params=None, payload=None, accept="application/json", missing=False):
+    def request(self, url, *, params=None, payload=None, accept="application/json", missing=False, referer=None):
         if params:
             url += "?" + urlencode(params)
         headers = {"Accept": accept, "User-Agent": "NekoMangaMetadata/1.0"}
+        if referer:
+            headers["Referer"] = referer
         if payload is not None:
             headers["Content-Type"] = "application/json"
         time.sleep(max(0, self.next_request - time.monotonic()))

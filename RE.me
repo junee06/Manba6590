@@ -6,7 +6,8 @@ Place this directory's contents at the root of a GitHub repository, as with the 
 
 | Provider | Catalog | Chapter and reader coverage |
 | --- | --- | --- |
-| MangaBall | Recently-updated API; sitemap and genre fallbacks | All-language chapter API and page manifests; public HTML fallback |
+| MangaDot | Public cursor-paginated search API, 100 titles per page | Complete chapter listing and reader manifest API; public reader loader for other sources |
+| MangaHub | Alphabetical GraphQL search, 50 titles per page | GraphQL title chapter list and reader manifest, with CDN prefix from public reader |
 | MangaDex | Documented public API, chronological pagination | All-language feeds; at-home page resolution on demand |
 | WeebCentral | Public series sitemap and alphabetical search coverage check | Chapter lists and ordered reader image URLs |
 | MangaNato | Public sitemap on manganato.gg | Offset-paginated chapter API and public reader images |
@@ -22,9 +23,9 @@ Run the stages in this order:
 4. `chapters` collects the available chapter releases and translations.
 5. `pages` collects reading references or page manifests.
 
-MangaBall uses its recently updated API with sitemap and genre fallback. MangaDex uses 100-title chronological API pages and overlapping time windows, normally rolling over at 5,000 rows to avoid deep offsets. It records the last successful creation timestamp and can retry an unexpected HTTP 400 or continue from that saved boundary if the offset repeatedly fails. MangaNato indexes all title sitemaps before fetching any individual title. WeebCentral first indexes its public sitemap, then traverses the search form's actual `Alphabet` sort in 32-title offsets until its explicit end-of-results marker. Search supplements the sitemap and also works if the sitemap is unavailable. The sources are deduplicated by native series ID.
+MangaDot follows opaque search cursors and preserves explicit catalog IDs. MangaHub uses alphabetical offset pagination. Their scan totals can change during collection, so refresh scans can fill coverage gaps. MangaDex uses 100-title chronological API pages and overlapping time windows, normally rolling over at 5,000 rows to avoid deep offsets. It records the last successful creation timestamp and can retry an unexpected HTTP 400 or continue from that saved boundary if the offset repeatedly fails. MangaNato indexes all title sitemaps before fetching any individual title. WeebCentral first indexes its public sitemap, then traverses the search form's actual `Alphabet` sort in 32-title offsets until its explicit end-of-results marker. Search supplements the sitemap and also works if the sitemap is unavailable. The sources are deduplicated by native series ID.
 
-Install the HTML parser for non-MangaBall providers and run each stage independently. Catalog and chapter stages retain resume checkpoints.
+Install the HTML parser and run each stage independently. Catalog and chapter stages retain resume checkpoints.
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -41,38 +42,31 @@ In Actions choose `mode` and `source`. For a catalog-first run, use `mode: catal
 
 Each worker stages only its own source files, fetches the latest branch, rebases, and retries ordinary pushes. Failed syncs preserve an unpushed checkpoint patch as a recovery artifact. Read-only requests retry transient network and server failures and honor short Retry-After intervals. Long rate-limit waits and access failures stop or pause the affected source rather than creating an infinite retry loop. `python src/catalog_status.py` displays the committed counts and resume checkpoints.
 
-An `all` catalog run skips completed and paused sources. The scheduled run retries paused sources, and an explicit single-source dispatch can retry one sooner. MangaBall returned HTTP 403 from GitHub's hosted runners during the live smoke test; its checkpoint was saved while the other workers completed normally.
+An `all` catalog run skips completed and paused sources. The scheduled run retries paused sources, and an explicit single-source dispatch can retry one sooner. MangaBall is retired from active source jobs.
 
-## MangaBall collection
-
-Python 3.12 and its standard library are enough for the MangaBall catalog crawl.
+## MangaDot and MangaHub
 
 ```powershell
-python src/scrape.py --catalog-only --limit 25
-python src/scrape.py --titles-only --max-minutes 30
-python src/scrape.py --chapters-only --max-minutes 30
-python src/scrape.py --discover-genres --limit 25
-python src/scrape.py --refresh
+python src/reader_sources.py --source mangadot --stage catalog --limit 2
+python src/reader_sources.py --source mangahub --stage catalog --limit 2
+python src/reader_sources.py --source mangadot --stage details
+python src/reader_sources.py --source mangahub --stage chapters
+python src/reader_sources.py --source mangadot --stage pages
 ```
 
-Use `--title <title-url>` for a focused run and `--data <directory>` to isolate its output. The first catalog run pages through MangaBall's recently-updated API at 100 titles per request and stores title metadata as it goes. The scraper then enumerates complete chapter lists across the catalog and collects reader manifests. Later runs reuse the index and resume pending work. Refresh starts a new API scan, retaining existing reader results and queuing newly discovered chapters. API errors trigger fallback discovery through public sitemap and genre routes.
+MangaDot uses its public search endpoint without an origin filter and saves each returned cursor. Its title loader provides published MangaBaka, MangaUpdates, Kitsu, AniList and other IDs, which feed the existing conservative mapper. User-upload reader manifests use their own chapter URL as the Referer. Chapter IDs retain the native source type to prevent collisions. MangaHub uses the GraphQL alphabetic catalog query and preserves native title and chapter IDs. The reader obtains ordered page paths from GraphQL and resolves them using the CDN prefix exposed by the public chapter page. Both sources store progress per page. Invalid catalog rows are retained for review, and HTTP or network errors preserve the last successful cursor. No reader image files are downloaded.
 
-- `data/catalog.json` maps title IDs to public URLs and checkpoints API pagination.
-- `data/genre-catalog.json` adds IDs from public genre pages and checkpoints the next page to scan. Select `genre_discovery` in GitHub Actions or run `--discover-genres` locally. The title crawl deduplicates the two indexes by ID. The sitemap is a subset of the site catalog, and genre discovery can still miss titles without a public tag.
-- `data/titles/<id-prefix>/<id>.json` stores title metadata, structured title details, and chapters keyed by MangaBall chapter ID. Separate releases of a chapter number retain separate IDs.
-- Chapter `pages` lists ordered image URLs from the reader manifest. Chapter `sources` lists external source URLs explicitly exposed by MangaBall. The scraper stores URLs and metadata without downloading image files or crawling external hosts.
-
-Chapter discovery uses the chapter-listing API without a language filter and keeps separate IDs for each available translation and release. The chapter-detail API supplies ordered image URLs, with public reader HTML as a fallback. Public title HTML supplements chapter source links where exposed. Catalog IDs are deduplicated. New updates can move titles between pages during a long scan, so a later refresh can discover missed titles. Reader records track empty, partial, and unavailable manifests.
+For a hosted connectivity check, select Actions mode `probe` and source `all` to test the two new sources independently. The results are saved to `data/<source>/probe.json`. MangaHub overlaps consecutive alphabetic pages and performs a popularity-order reconciliation if the first scan reports a coverage gap.
 
 ## Map manga metadata
 
 Collect source title records with the catalog stages first. From this directory, run the metadata command with a small limit to check the mappings before continuing through the catalog.
 
 ```powershell
-python src/enrich.py --source mangaball --limit 10
+python src/enrich.py --source mangadot --limit 10
 python -m pip install -r requirements.txt
 python src/enrich.py --source weebcentral --limit 10
-python src/enrich.py --source both --limit 20
+python src/enrich.py --source mangahub --limit 20
 python src/enrich.py --source all --limit 20
 python src/enrich.py --source mangadex --limit 10
 python src/enrich.py --malsync-id 13
@@ -89,9 +83,9 @@ Malformed individual metadata records are deferred under `data/metadata/failures
 For reviewed exceptions, put IDs in `mapping-overrides.json` and run metadata mode with refresh enabled. For example, a key can be `"weebcentral:<series-id>"` and its value can be `{"mangabaka":"1995","kitsu":"56355","anilist":"118586"}`.
 
 - `data/metadata/titles/` contains per-catalog mappings and normalized provider metadata, including available titles, dates, publication details, descriptions, genres, creators, ratings, and cover references.
-- `data/metadata/providers/` contains the original responses for mapped MangaBaka, Kitsu, and MangaUpdates records. `data/metadata/search/` caches candidate summaries to reuse searches across both catalogs.
+- `data/metadata/providers/` contains the original responses for mapped MangaBaka, Kitsu, and MangaUpdates records. `data/metadata/search/` caches candidate summaries to reuse searches across the catalogs.
 - `data/metadata/crosslinks.json` joins corroborated title IDs across the reading providers.
-- `data/<source>/catalog.json` holds the deduplicated title URL index and discovery checkpoints. `titles/` and `readers/` store title/chapters and reading references in later stages. MangaBall retains its original `data/catalog.json` and `data/titles/` format.
+- `data/<source>/catalog.json` holds the deduplicated title URL index and discovery checkpoints. `titles/` and `readers/` store title/chapters and reading references in later stages.
 - `data/metadata/malsync/` caches candidate source URLs, including ambiguous variants.
 
 Batch mappings include AniList IDs and links when available from the catalog or MangaBaka. For a direct lookup, `python src/enrich.py --anilist-id 118586` prints one record without storing it. AniList prohibits bulk collection through its API. The data keeps provider attribution and MangaDex chapter records retain scanlation-group relationships. MangaBaka and MangaDex have non-commercial-use terms. [AniList terms](https://docs.anilist.co/guide/terms-of-use) · [MangaBaka developer docs](https://mangabaka.org/developers) · [MangaUpdates acceptable use](https://mangaupdates.apidocumentation.com/) · [MangaDex acceptable use](https://gitlab.com/mangadex-pub/mangadex-api-docs/-/blob/main/index.md)

@@ -131,11 +131,11 @@ class ReaderSourceTests(unittest.TestCase):
     def test_crosslinks_across_three_catalogs(self):
         with tempfile.TemporaryDirectory() as folder:
             data = Path(folder)
-            for source, identifier in (("mangaball", "a"), ("manganato", "b"), ("mangadex", "c")):
+            for source, identifier in (("mangadot", "a"), ("manganato", "b"), ("mangadex", "c")):
                 write_json(mapping_path(data, source, identifier), {
                     "match_version": MATCH_VERSION, "title": {"id": identifier, "names": ["Example"]},
                     "providers": {"anilist": {"status": "linked", "id": "123"}},
                 })
             link_catalogs(data)
             self.assertEqual(read_json(data / "metadata/crosslinks.json", {}),
-                             {"anilist:123": {"mangaball": ["a"], "manganato": ["b"], "mangadex": ["c"]}})
+                             {"anilist:123": {"mangadot": ["a"], "manganato": ["b"], "mangadex": ["c"]}})
