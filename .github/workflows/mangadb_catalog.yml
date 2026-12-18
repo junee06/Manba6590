@@ -6,67 +6,40 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Collect MangaBall pages, discover genre titles, or map metadata
+        description: Database building stage
         type: choice
         options:
           - catalog
-          - genre_discovery
-          - source_catalog
+          - details
           - metadata
-        default: catalog
-      metadata_source:
-        description: Catalogs to map in metadata mode
-        type: choice
-        options:
-          - mangaball
-          - weebcentral
-          - both
-          - all
-          - mangadex
-          - comix
-          - comick
-          - manganato
-        default: mangaball
-      reading_source:
-        description: Reading provider to crawl in source_catalog mode
-        type: choice
-        options:
-          - weebcentral
-          - mangadex
-          - comix
-          - comick
-          - manganato
-        default: mangadex
-      source_stage:
-        description: Stage for the selected reading provider
-        type: choice
-        options:
-          - catalog
           - chapters
           - pages
+          - genre_discovery
         default: catalog
-      weeb_latest_offset:
-        description: WeebCentral latest-updates offset (blank scans the full catalog)
-        required: false
-        type: string
+      source:
+        description: Active reading source
+        type: choice
+        options:
+          - all
+          - mangaball
+          - weebcentral
+          - mangadex
+          - manganato
+        default: all
       max_minutes:
-        description: Maximum scrape time in minutes (1–330)
+        description: Maximum time for each source worker (1–330 minutes)
         default: '270'
       limit:
-        description: Maximum records processed in the selected mode (0 for unlimited)
+        description: Maximum records or catalog pages per worker (0 for unlimited)
         default: '0'
-      titles_only:
-        description: Collect title metadata and initial chapter links
-        type: boolean
-        default: false
-      chapters_only:
-        description: Collect the catalog and complete chapter listings before reader pages
-        type: boolean
-        default: false
       refresh:
-        description: Restart the MangaBall catalog scan or reprocess metadata
+        description: Restart catalog discovery, refresh metadata, or revisit non-MangaBall details
         type: boolean
         default: false
+      weeb_latest_offset:
+        description: Optional WeebCentral latest-updates offset for metadata mode
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -76,57 +49,48 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  scrape:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      sources: ${{ steps.matrix.outputs.sources }}
+      mode: ${{ steps.matrix.outputs.mode }}
+    steps:
+      - id: matrix
+        env:
+          MODE: ${{ inputs.mode || 'catalog' }}
+          SOURCE: ${{ inputs.source || 'all' }}
+        run: |
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          if [[ "$MODE" == genre_discovery ]]; then
+            echo 'sources=["mangaball"]' >> "$GITHUB_OUTPUT"
+          elif [[ "$MODE" != metadata && "$SOURCE" == all ]]; then
+            echo 'sources=["mangaball","weebcentral","mangadex","manganato"]' >> "$GITHUB_OUTPUT"
+          else
+            echo "sources=[\"$SOURCE\"]" >> "$GITHUB_OUTPUT"
+          fi
+
+  crawl:
+    name: ${{ needs.plan.outputs.mode }} · ${{ matrix.source }}
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ${{ fromJSON(needs.plan.outputs.sources) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Resume catalog crawl
-        if: ${{ inputs.mode != 'metadata' && inputs.mode != 'source_catalog' }}
+      - name: Run selected stage
         env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          SOURCE: ${{ matrix.source }}
           MAX_MINUTES: ${{ inputs.max_minutes || '90' }}
           LIMIT: ${{ inputs.limit || '0' }}
-          REFRESH: ${{ inputs.refresh }}
-          TITLES_ONLY: ${{ inputs.titles_only }}
-          CHAPTERS_ONLY: ${{ inputs.chapters_only }}
-          MODE: ${{ inputs.mode || 'catalog' }}
-        run: |
-          if [[ ! "$MAX_MINUTES" =~ ^[1-9][0-9]{0,2}$ ]] || (( MAX_MINUTES > 330 )); then
-            echo 'max_minutes must be between 1 and 330' >&2
-            exit 1
-          fi
-          args=(--max-minutes "$MAX_MINUTES" --limit "$LIMIT")
-          if [[ "$MODE" == genre_discovery ]]; then
-            args+=(--discover-genres)
-          else
-            if [[ "$REFRESH" == true ]]; then args+=(--refresh); fi
-            if [[ "$TITLES_ONLY" == true ]]; then args+=(--titles-only); fi
-            if [[ "$CHAPTERS_ONLY" == true ]]; then args+=(--chapters-only); fi
-          fi
-          python src/scrape.py "${args[@]}"
-      - name: Resume reading provider crawl
-        if: ${{ inputs.mode == 'source_catalog' }}
-        env:
-          MAX_MINUTES: ${{ inputs.max_minutes || '90' }}
-          LIMIT: ${{ inputs.limit || '0' }}
-          SOURCE: ${{ inputs.reading_source }}
-          STAGE: ${{ inputs.source_stage }}
-        run: |
-          if [[ ! "$MAX_MINUTES" =~ ^[1-9][0-9]{0,2}$ ]] || (( MAX_MINUTES > 330 )); then
-            echo 'max_minutes must be between 1 and 330' >&2
-            exit 1
-          fi
-          python -m pip install -r requirements.txt
-          python src/reader_sources.py --source "$SOURCE" --stage "$STAGE" --max-minutes "$MAX_MINUTES" --limit "$LIMIT"
-      - name: Resume manga metadata mapping
-        if: ${{ inputs.mode == 'metadata' }}
-        env:
-          MAX_MINUTES: ${{ inputs.max_minutes || '90' }}
-          LIMIT: ${{ inputs.limit || '0' }}
-          SOURCE: ${{ inputs.metadata_source || 'mangaball' }}
           REFRESH: ${{ inputs.refresh }}
           WEEB_LATEST_OFFSET: ${{ inputs.weeb_latest_offset }}
         run: |
@@ -134,28 +98,44 @@ jobs:
             echo 'max_minutes must be between 1 and 330' >&2
             exit 1
           fi
-          args=(--source "$SOURCE" --max-minutes "$MAX_MINUTES" --limit "$LIMIT")
-          if [[ "$SOURCE" != mangaball ]]; then
+          args=(--max-minutes "$MAX_MINUTES" --limit "$LIMIT")
+          if [[ "$REFRESH" == true && ( "$MODE" == catalog || "$MODE" == metadata || ( "$MODE" == details && "$SOURCE" != mangaball ) ) ]]; then args+=(--refresh); fi
+
+          if [[ "$MODE" == metadata ]]; then
+            if [[ -n "$WEEB_LATEST_OFFSET" ]]; then
+              python -m pip install -r requirements.txt
+              args+=(--weeb-latest-offset "$WEEB_LATEST_OFFSET")
+            fi
+            if [[ -f mapping-overrides.json ]]; then args+=(--overrides mapping-overrides.json); fi
+            python src/enrich.py --source "$SOURCE" "${args[@]}"
+          elif [[ "$SOURCE" == mangaball ]]; then
+            case "$MODE" in
+              catalog) args+=(--catalog-only) ;;
+              details) args+=(--titles-only) ;;
+              chapters) args+=(--chapters-only) ;;
+              genre_discovery) args+=(--discover-genres) ;;
+            esac
+            python src/scrape.py "${args[@]}"
+          else
             python -m pip install -r requirements.txt
+            python src/reader_sources.py --source "$SOURCE" --stage "$MODE" "${args[@]}"
           fi
-          if [[ -n "$WEEB_LATEST_OFFSET" ]]; then args+=(--weeb-latest-offset "$WEEB_LATEST_OFFSET"); fi
-          if [[ "$REFRESH" == true ]]; then args+=(--refresh); fi
-          if [[ -f mapping-overrides.json ]]; then args+=(--overrides mapping-overrides.json); fi
-          python src/enrich.py "${args[@]}"
       - name: Commit and push progress
         if: ${{ !cancelled() && github.ref_type == 'branch' }}
         env:
           BRANCH: ${{ github.ref_name }}
+          SOURCE: ${{ matrix.source }}
+          MODE: ${{ needs.plan.outputs.mode }}
         run: |
           if [[ ! -d data ]]; then exit 0; fi
           git add -- data
           if git diff --cached --quiet; then exit 0; fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m 'Sync MangaDB catalog [skip ci]'
-          for attempt in 1 2 3; do
+          git commit -m "Sync MangaDB $SOURCE $MODE progress [skip ci]"
+          for attempt in 1 2 3 4 5; do
             git pull --rebase origin "$BRANCH"
             if git push origin "HEAD:refs/heads/$BRANCH"; then exit 0; fi
-            sleep 5
+            sleep $((attempt * 5))
           done
           exit 1

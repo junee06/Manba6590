@@ -14,9 +14,10 @@ from bs4 import BeautifulSoup
 
 from providers import Api, names
 from scrape import read_json, write_json
-from weebcentral import WeebCentral
+from weebcentral import WeebCentral, site_link
 
-SOURCES = ("mangadex", "comix", "comick", "manganato", "weebcentral")
+# Comix and ComicK adapters remain available for future use, but are not active crawl targets.
+SOURCES = ("mangadex", "manganato", "weebcentral")
 MD = "https://api.mangadex.org"
 COMICK = "https://api.comick.dev"
 NATO = "https://www.manganato.gg"
@@ -224,34 +225,46 @@ def mangadex_page(api, endpoint, cursor, limit, includes):
     payload = api.request(MD + endpoint, params=params)
     if payload.get("result") != "ok" or not isinstance(payload.get("data"), list):
         raise RuntimeError("Unexpected MangaDex collection")
-    return payload["data"], advance_time(cursor, payload["data"], limit, payload["total"])
+    return payload["data"], advance_time(cursor, payload["data"], limit, payload["total"]), payload["total"]
 
 
-def catalog_dex(api, data, deadline, limit):
+def catalog_dex(api, data, deadline, limit, refresh=False):
     path = data / "mangadex" / "catalog.json"
-    state = read_json(path, {"cursor": {"offset": 0}, "complete": False})
+    state = read_json(path, {"cursor": {"offset": 0}, "complete": False, "titles": {}})
+    state.setdefault("titles", {})
+    if refresh:
+        state.update(cursor={"offset": 0}, complete=False)
+        write_json(path, state)
     count = 0
     while not state["complete"] and time.monotonic() < deadline and (not limit or count < limit):
-        rows, cursor = mangadex_page(api, "/manga", state["cursor"], 100, ["author", "artist", "cover_art"])
+        rows, cursor, total = mangadex_page(api, "/manga", state["cursor"], 100, ["author", "artist", "cover_art"])
+        if not state["cursor"].get("since"):
+            state["reported_total"] = total
         for row in rows:
-            save_title(data, "mangadex", mangadex_record(row))
+            record = mangadex_record(row)
+            record["detailGeneration"] = state.get("detail_generation", 0)
+            save_title(data, "mangadex", record)
+            state["titles"][record["id"]] = record["url"]
         state.update(cursor=cursor, complete=cursor is None)
         write_json(path, state)
         count += 1
-        print(f"MangaDex catalog: {len(rows)} title records; next {cursor}", flush=True)
+        print(f"MangaDex catalog: {len(state['titles'])} unique title IDs; next {cursor}", flush=True)
 
 
-def catalog_sitemap(api, source, data, deadline, limit):
+def catalog_sitemap(api, source, data, deadline, limit, refresh=False):
     path = data / source / "catalog.json"
     state = read_json(path, None)
-    if state is None:
+    if state is None or refresh:
         origin = urlsplit(SITEMAPS[source]).hostname
         shards = [url for url in xml_locs(api, SITEMAPS[source]) if urlsplit(url).hostname == origin]
+        if source == "manganato":
+            shards = [url for url in shards if re.fullmatch(r"/sitemap-comic-\d+\.xml", urlsplit(url).path)]
         if not shards:
             raise RuntimeError(f"No {source} sitemap shards")
-        state = {"shards": shards, "shard": 0, "position": 0, "complete": False}
+        state = {"shards": shards, "shard": 0, "complete": False,
+                 "titles": (state or {}).get("titles", {}),
+                 "detail_generation": (state or {}).get("detail_generation", 0)}
         write_json(path, state)
-    parser = {"comix": comix_record, "comick": comick_record, "manganato": manganato_record}[source]
     count = 0
     while not state["complete"] and time.monotonic() < deadline and (not limit or count < limit):
         shard = state["shard"]
@@ -259,57 +272,100 @@ def catalog_sitemap(api, source, data, deadline, limit):
             state["complete"] = True
             write_json(path, state)
             return
-        shard_file = data / source / "sitemaps" / f"{shard}.json"
-        urls = read_json(shard_file, None)
-        if urls is None:
-            urls = [url for url in xml_locs(api, state["shards"][shard]) if title_path(source, url)]
-            write_json(shard_file, urls)
-        index = state["position"]
-        if index >= len(urls):
-            state.update(shard=shard + 1, position=0)
-            write_json(path, state)
-            continue
-        url = urls[index]
-        try:
-            save_title(data, source, parser(api, url, title_path(source, url)))
-        except HTTPError as error:
-            if error.code not in {404, 410}:
-                raise
-            print(f"{source} title unavailable: {url}", flush=True)
-        state["position"] += 1
+        urls = xml_locs(api, state["shards"][shard])
+        entries = {identifier: url for url in urls if (identifier := title_path(source, url))}
+        if source == "manganato" and not entries:
+            raise RuntimeError(f"Empty MangaNato title sitemap: {state['shards'][shard]}")
+        state.setdefault("titles", {}).update(entries)
+        state.update(shard=shard + 1, complete=shard + 1 >= len(state["shards"]))
         write_json(path, state)
         count += 1
-        print(f"{source} catalog shard {shard}, title {index + 1}/{len(urls)}", flush=True)
+        print(f"{source} sitemap {shard + 1}/{len(state['shards'])}: {len(state['titles'])} unique IDs", flush=True)
 
 
-def catalog_weeb(api, data, deadline, limit):
+def catalog_weeb(api, data, deadline, limit, refresh=False):
     source = "weebcentral"
     weeb = WeebCentral(api)
     path = data / source / "catalog.json"
-    state = read_json(path, {"offset": 0, "position": 0, "complete": False})
+    state = read_json(path, {"offset": 0, "sitemap_attempted": False, "complete": False, "titles": {}})
+    state.setdefault("titles", {})
+    if refresh:
+        state.update(offset=0, sitemap_attempted=False, complete=False, search_ids=[])
+        state.pop("previous_page_ids", None)
+        write_json(path, state)
     count = 0
+    if not state.get("sitemap_attempted") and time.monotonic() < deadline and (not limit or count < limit):
+        try:
+            entries = dict(link for url in xml_locs(api, "https://weebcentral.com/sitemap.xml")
+                           if (link := site_link(url, "series")))
+            if not entries:
+                raise RuntimeError("WeebCentral sitemap contains no series IDs")
+            state["titles"].update(entries)
+            state["sitemap_total"] = len(entries)
+            state.pop("sitemap_error", None)
+            print(f"WeebCentral sitemap: {len(entries)} unique series IDs", flush=True)
+        except (OSError, ValueError, RuntimeError, ET.ParseError) as error:
+            state["sitemap_error"] = str(error)
+            print(f"WeebCentral sitemap unavailable; using alphabetical search: {error}", flush=True)
+        state["sitemap_attempted"] = True
+        write_json(path, state)
+        count += 1
     while not state["complete"] and time.monotonic() < deadline and (not limit or count < limit):
         offset = state["offset"]
-        cache = data / source / "search-data" / f"{offset}.json"
-        rows = read_json(cache, None)
-        if rows is None:
-            rows = weeb.browse(offset)
-            write_json(cache, rows)
-        if offset and rows:
-            previous = read_json(data / source / "search-data" / f"{offset - 32}.json", [])
-            if {row["id"] for row in rows} == {row["id"] for row in previous}:
-                raise RuntimeError(f"WeebCentral repeated catalog results at offset {offset}")
+        rows = weeb.browse(offset, sort="Alphabet", order="Ascending")
+        page_ids = sorted({row["id"] for row in rows})
+        if rows and page_ids == state.get("previous_page_ids"):
+            raise RuntimeError(f"WeebCentral repeated catalog results at offset {offset}")
+        write_json(data / source / "alphabetical-search" / f"{offset}.json", rows)
         if not rows:
             state["complete"] = True
-        elif state["position"] >= len(rows):
-            state.update(offset=offset + 32, position=0)
+            state["search_unique"] = len(state.get("search_ids", []))
         else:
-            row = rows[state["position"]]
-            save_title(data, source, {**row, **weeb.detail(row["id"])})
-            state["position"] += 1
-            count += 1
-            print(f"WeebCentral title {row['id']}", flush=True)
+            state["titles"].update((row["id"], row["url"]) for row in rows)
+            state["search_ids"] = sorted(set(state.get("search_ids", [])) | set(page_ids))
+            state.update(offset=offset + 32, previous_page_ids=page_ids)
         write_json(path, state)
+        count += 1
+        print(f"WeebCentral search offset {offset}: {len(rows)} rows, {len(state['titles'])} unique IDs", flush=True)
+
+
+def catalog_details(api, source, data, deadline, limit, wanted, refresh=False):
+    catalog_path = data / source / "catalog.json"
+    state = read_json(catalog_path, {"titles": {}})
+    if not state.get("complete"):
+        raise RuntimeError(f"{source} catalog discovery is incomplete; finish the catalog stage first")
+    if refresh:
+        state["detail_generation"] = state.get("detail_generation", 0) + 1
+        write_json(catalog_path, state)
+    generation = state.get("detail_generation", 0)
+    count = 0
+    for identifier, url in state["titles"].items():
+        if wanted and identifier != wanted:
+            continue
+        if time.monotonic() >= deadline or (limit and count >= limit):
+            return
+        path = title_file(data, source, identifier)
+        existing = read_json(path, {})
+        if (existing.get("title") or existing.get("availability") == "unavailable") and existing.get("detailGeneration", 0) == generation:
+            continue
+        try:
+            if source == "mangadex":
+                response = api.request(f"{MD}/manga/{identifier}", params=[("includes[]", item) for item in
+                                                                         ("author", "artist", "cover_art")])
+                row = mangadex_record(response["data"])
+            elif source == "weebcentral":
+                row = WeebCentral(api).detail(identifier)
+            else:
+                row = manganato_record(api, url, identifier)
+            row.update(detailGeneration=generation, availability="available")
+            save_title(data, source, row)
+        except HTTPError as error:
+            if error.code not in {404, 410}:
+                raise
+            write_json(path, {**existing, "id": identifier, "url": url, "availability": "unavailable",
+                              "detailGeneration": generation})
+        count += 1
+        print(f"{source} title details {identifier}", flush=True)
 
 
 def chapter_row(identifier, url, details, number=None, name=None, date=None, language=None):
@@ -320,7 +376,7 @@ def chapter_row(identifier, url, details, number=None, name=None, date=None, lan
 def chapter_page(api, source, record, cursor):
     identifier = record["id"]
     if source == "mangadex":
-        rows, next_cursor = mangadex_page(api, f"/manga/{identifier}/feed", cursor, 500, ["scanlation_group"])
+        rows, next_cursor, _ = mangadex_page(api, f"/manga/{identifier}/feed", cursor, 500, ["scanlation_group"])
         return [chapter_row(row["id"], "https://mangadex.org/chapter/" + row["id"], row,
                             row["attributes"].get("chapter"), row["attributes"].get("title"),
                             row["attributes"].get("publishAt"), row["attributes"].get("translatedLanguage"))
@@ -357,6 +413,8 @@ def catalog_chapters(api, source, data, deadline, limit, wanted):
         if wanted and path.stem != wanted:
             continue
         record = read_json(path, {})
+        if record.get("availability") == "unavailable":
+            continue
         state = record.get("chapterScan") or {"cursor": {}, "complete": False}
         if state["complete"]:
             continue
@@ -451,12 +509,13 @@ def catalog_readers(api, source, data, deadline, limit, wanted, chapter_id):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", choices=SOURCES, required=True)
-    parser.add_argument("--stage", choices=("catalog", "chapters", "pages"), default="catalog")
+    parser.add_argument("--stage", choices=("catalog", "details", "chapters", "pages"), default="catalog")
     parser.add_argument("--data", type=Path, default=Path("data"))
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--max-minutes", type=int, default=90)
     parser.add_argument("--title-id")
     parser.add_argument("--chapter-id")
+    parser.add_argument("--refresh", action="store_true", help="Restart catalog discovery or revisit title details.")
     args = parser.parse_args()
     if args.limit < 0 or args.max_minutes <= 0:
         parser.error("Limit and time budget must be nonnegative and positive respectively.")
@@ -467,11 +526,13 @@ def main():
     try:
         if args.stage == "catalog":
             if args.source == "mangadex":
-                catalog_dex(api, args.data, deadline, args.limit)
+                catalog_dex(api, args.data, deadline, args.limit, args.refresh)
             elif args.source == "weebcentral":
-                catalog_weeb(api, args.data, deadline, args.limit)
+                catalog_weeb(api, args.data, deadline, args.limit, args.refresh)
             else:
-                catalog_sitemap(api, args.source, args.data, deadline, args.limit)
+                catalog_sitemap(api, args.source, args.data, deadline, args.limit, args.refresh)
+        elif args.stage == "details":
+            catalog_details(api, args.source, args.data, deadline, args.limit, args.title_id, args.refresh)
         elif args.stage == "chapters":
             catalog_chapters(api, args.source, args.data, deadline, args.limit, args.title_id)
         else:

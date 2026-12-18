@@ -133,10 +133,10 @@ class WeebCentral:
     def __init__(self, api):
         self.api = api
 
-    def browse(self, offset):
+    def browse(self, offset, *, sort="Best Match", order="Descending"):
         html = self.api.request(BASE + "/search/data", params={
             "limit": PAGE_SIZE, "offset": offset, "display_mode": "Full Display",
-            "sort": "Best Match", "order": "Descending", "official": "Any",
+            "sort": sort, "order": order, "official": "Any",
             "anime": "Any", "adult": "Any",
         }, accept="text/html")
         return parse_catalog(html)

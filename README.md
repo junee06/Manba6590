@@ -1,6 +1,6 @@
 # MangaDB GHA
 
-Place this directory's contents at the root of a GitHub repository, as with the other standalone GHA scrapers. Run **MangaDB Catalog Builder** from the Actions tab. The default branch resumes MangaBall daily. Other sources and metadata mapping are available through workflow dispatch. The workflow commits resumable JSON data and needs write access to the branch.
+Place this directory's contents at the root of a GitHub repository, as with the other standalone GHA scrapers. Run **MangaDB Catalog Builder** from the Actions tab. Select the stage and source, or select `all` to run the four independent source workers in parallel. The scheduled job resumes catalog discovery daily. The workflow commits resumable JSON data and needs write access to the branch.
 
 ## Reading providers
 
@@ -8,33 +8,43 @@ Place this directory's contents at the root of a GitHub repository, as with the 
 | --- | --- | --- |
 | MangaBall | Recently-updated API; sitemap and genre fallbacks | All-language chapter API and page manifests; public HTML fallback |
 | MangaDex | Documented public API, chronological pagination | All-language feeds; at-home page resolution on demand |
-| WeebCentral | Public search HTML | Chapter lists and ordered reader image URLs |
+| WeebCentral | Public series sitemap and alphabetical search coverage check | Chapter lists and ordered reader image URLs |
 | MangaNato | Public sitemap on manganato.gg | Offset-paginated chapter API and public reader images |
-| ComicK | Public sitemap and api.comick.dev | Chapter API; reader manifests or external URLs where provided. The sampled manifests were empty. |
-| Comix | Public sitemap and title-page JSON | Public first/latest chapter links. Protected chapter APIs are unavailable to direct requests; chapter coverage is partial. |
-
-The MangaNato and ComicK endpoints in the reference project were outdated. Their currently accessible domains are used here. Comix records preserve public metadata without requiring its signing protocol.
+ComicK and Comix are paused. Their adapter code is retained for future use and neither is an active workflow target.
 
 ## Collection stages
 
-For providers other than MangaBall, install the HTML parser and run each stage independently. All catalog and chapter stages retain resume checkpoints.
+Run the stages in this order:
+
+1. `catalog` collects native title IDs and public URLs, plus metadata that the catalog API already includes.
+2. `details` fetches remaining title metadata after the catalog is complete.
+3. `metadata` maps source titles across metadata providers and creates crosslinks.
+4. `chapters` collects the available chapter releases and translations.
+5. `pages` collects reading references or page manifests.
+
+MangaBall uses its recently updated API with sitemap and genre fallback. MangaDex uses 100-title chronological API pages and overlapping time windows to avoid its offset ceiling. MangaNato indexes all title sitemaps before fetching any individual title. WeebCentral first indexes its public sitemap, then traverses the search form's actual `Alphabet` sort in 32-title offsets until its explicit end-of-results marker. Search supplements the sitemap and also works if the sitemap is unavailable. The two sources are deduplicated by native series ID.
+
+Install the HTML parser for non-MangaBall providers and run each stage independently. Catalog and chapter stages retain resume checkpoints.
 
 ```powershell
 python -m pip install -r requirements.txt
 python src/reader_sources.py --source mangadex --stage catalog --limit 2
+python src/reader_sources.py --source manganato --stage catalog
+python src/reader_sources.py --source weebcentral --stage catalog --limit 5
+python src/reader_sources.py --source weebcentral --stage details --limit 10
 python src/reader_sources.py --source mangadex --stage chapters --limit 10
 python src/reader_sources.py --source weebcentral --stage pages --limit 10
 python src/reader_sources.py --source mangadex --stage pages --chapter-id <chapter-uuid>
 ```
 
-In Actions select `source_catalog`, then choose `reading_source` and `source_stage` (catalog, chapters or pages). MangaDex page-stage records keep the official resolver, since at-home image servers provide temporary delivery locations. A specific chapter resolution prints current URLs on demand. No image files are downloaded. Comix page-stage records indicate link-only coverage and ComicK records flag absent manifests.
+In Actions choose `mode` and `source`. For a catalog-first run, use `mode: catalog`, `source: all`, and leave refresh disabled when resuming. Other stages are dispatched after catalog discovery finishes. Metadata mapping runs in one job because it shares provider caches and crosslinks. MangaDex page-stage records keep the official resolver, since at-home image servers provide temporary delivery locations. A specific chapter resolution prints current URLs on demand. No image files are downloaded.
 
 ## MangaBall collection
 
 Python 3.12 and its standard library are enough for the MangaBall catalog crawl.
 
 ```powershell
-python src/scrape.py --limit 25
+python src/scrape.py --catalog-only --limit 25
 python src/scrape.py --titles-only --max-minutes 30
 python src/scrape.py --chapters-only --max-minutes 30
 python src/scrape.py --discover-genres --limit 25
@@ -66,7 +76,7 @@ python src/enrich.py --source weebcentral --weeb-start-offset 64 --limit 5
 python src/enrich.py --source weebcentral --weeb-latest-offset 242 --limit 5
 ```
 
-For GitHub Actions, select `metadata` mode and select one reading source or `all` for saved catalogs. The existing `weebcentral` or `both` mode also supports live WeebCentral discovery. Set `weeb_latest_offset` to refresh titles from one `/latest-updates/{offset}` fragment.
+For GitHub Actions, select `metadata` mode and select one reading source or `all` to match saved title records. Set `weeb_latest_offset` when you specifically want to refresh titles from one `/latest-updates/{offset}` fragment.
 
 The mapping prefers provider IDs published by the catalog or by MangaBaka and flags disagreements between those IDs. A search can auto-match only when one exact title or alias candidate also agrees on author, format, and publication year. MALSync maps known MyAnimeList IDs to candidate reading sources; saved title and author metadata must corroborate a candidate before linking it. Weak matches remain in review, and multiple plausible candidates remain ambiguous. Cross-catalog joins require agreement on shared provider IDs. Existing mappings are rechecked when the matching rules change.
 
@@ -75,7 +85,7 @@ For reviewed exceptions, put IDs in `mapping-overrides.json` and run metadata mo
 - `data/metadata/titles/` contains per-catalog mappings and normalized provider metadata, including available titles, dates, publication details, descriptions, genres, creators, ratings, and cover references.
 - `data/metadata/providers/` contains the original responses for mapped MangaBaka, Kitsu, and MangaUpdates records. `data/metadata/search/` caches candidate summaries to reuse searches across both catalogs.
 - `data/metadata/crosslinks.json` joins corroborated title IDs across the reading providers.
-- `data/<source>/catalog.json`, `titles/` and `readers/` store the source's progress, title and chapter metadata, and reading references. MangaBall retains its original `data/catalog.json` and `data/titles/` format.
+- `data/<source>/catalog.json` holds the deduplicated title URL index and discovery checkpoints. `titles/` and `readers/` store title/chapters and reading references in later stages. MangaBall retains its original `data/catalog.json` and `data/titles/` format.
 - `data/metadata/malsync/` caches candidate source URLs, including ambiguous variants.
 
 Batch mappings include AniList IDs and links when available from the catalog or MangaBaka. For a direct lookup, `python src/enrich.py --anilist-id 118586` prints one record without storing it. AniList prohibits bulk collection through its API. The data keeps provider attribution and MangaDex chapter records retain scanlation-group relationships. MangaBaka and MangaDex have non-commercial-use terms. [AniList terms](https://docs.anilist.co/guide/terms-of-use) · [MangaBaka developer docs](https://mangabaka.org/developers) · [MangaUpdates acceptable use](https://mangaupdates.apidocumentation.com/) · [MangaDex acceptable use](https://gitlab.com/mangadex-pub/mangadex-api-docs/-/blob/main/index.md)

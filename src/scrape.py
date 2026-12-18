@@ -402,6 +402,9 @@ def scrape(args):
         genres = read_json(args.data / "genre-catalog.json", {"titles": {}})
         titles = catalog["titles"] | genres["titles"]
     generation = catalog["generation"]
+    if args.catalog_only:
+        print(f"Catalog contains {len(titles)} unique title URLs", flush=True)
+        return
     for title_id, url in titles.items():
         path = title_path(args.data, title_id)
         record = read_json(path, {"id": title_id, "chapters": {}, "generation": -1})
@@ -515,6 +518,7 @@ def main():
     stage = parser.add_mutually_exclusive_group()
     stage.add_argument("--titles-only", action="store_true")
     stage.add_argument("--chapters-only", action="store_true")
+    stage.add_argument("--catalog-only", action="store_true", help="Collect title IDs and available catalog metadata only.")
     parser.add_argument("--discover-genres", action="store_true", help="Resume collecting public genre title URLs.")
     parser.add_argument("--refresh", action="store_true", help="Start a new API catalog scan and revisit title pages.")
     parser.add_argument("--limit", type=int, default=0, help="Maximum title, reader, or genre-page requests, or zero for unlimited.")
@@ -525,7 +529,7 @@ def main():
         parser.error("Use a nonnegative limit, positive time budget, and delay of at least 0.5 seconds.")
     if args.title and (args.refresh or any(not route(url, "title") for url in args.title)):
         parser.error("--title requires MangaBall title URLs and cannot be combined with --refresh.")
-    if args.discover_genres and (args.title or args.refresh or args.titles_only or args.chapters_only):
+    if args.discover_genres and (args.title or args.refresh or args.titles_only or args.chapters_only or args.catalog_only):
         parser.error("--discover-genres is a separate catalog discovery pass.")
     try:
         scrape(args)
