@@ -358,12 +358,17 @@ def catalog_details(api, source, data, deadline, limit, wanted, refresh=False):
             else:
                 row = manganato_record(api, url, identifier)
             row.update(detailGeneration=generation, availability="available")
+            row["detailError"] = None
             save_title(data, source, row)
         except HTTPError as error:
             if error.code not in {404, 410}:
                 raise
             write_json(path, {**existing, "id": identifier, "url": url, "availability": "unavailable",
                               "detailGeneration": generation})
+        except (KeyError, TypeError, ValueError) as error:
+            write_json(path, {**existing, "id": identifier, "url": url, "availability": "retry",
+                              "detailError": str(error)})
+            print(f"{source} title {identifier} deferred: {error}", flush=True)
         count += 1
         print(f"{source} title details {identifier}", flush=True)
 
@@ -422,10 +427,27 @@ def catalog_chapters(api, source, data, deadline, limit, wanted):
         while not state["complete"]:
             if time.monotonic() >= deadline or (limit and count >= limit):
                 return
-            rows, cursor, coverage = chapter_page(api, source, record, state["cursor"])
+            try:
+                rows, cursor, coverage = chapter_page(api, source, record, state["cursor"])
+            except HTTPError as error:
+                if error.code not in {404, 410}:
+                    raise
+                state["complete"] = True
+                record.update(chapterScan=state, chapterCoverage="unavailable")
+                write_json(path, record)
+                count += 1
+                break
+            except (KeyError, TypeError, ValueError) as error:
+                record["chapterError"] = str(error)
+                record["chapterScan"] = state
+                write_json(path, record)
+                print(f"{source} chapters {record['id']} deferred: {error}", flush=True)
+                count += 1
+                break
             chapters.update((row["id"], row) for row in rows)
             state.update(cursor=cursor, complete=cursor is None)
-            record.update(chapters=list(chapters.values()), chapterScan=state, chapterCoverage=coverage)
+            record.update(chapters=list(chapters.values()), chapterScan=state, chapterCoverage=coverage,
+                          chapterError=None)
             write_json(path, record)
             count += 1
             print(f"{source} chapters {record['id']}: {len(chapters)} releases, {coverage}", flush=True)
@@ -491,11 +513,18 @@ def catalog_readers(api, source, data, deadline, limit, wanted, chapter_id):
             if chapter_id and identifier != chapter_id:
                 continue
             target = reader_file(data, source, identifier)
-            if target.exists() and not chapter_id:
+            if target.exists() and not chapter_id and read_json(target, {}).get("status") != "retry":
                 continue
             if time.monotonic() >= deadline or (limit and count >= limit):
                 return
-            manifest = page_manifest(api, source, chapter)
+            try:
+                manifest = page_manifest(api, source, chapter)
+            except HTTPError as error:
+                if error.code not in {404, 410}:
+                    raise
+                manifest = {"status": "unavailable", "pages": [], "error": str(error)}
+            except (KeyError, TypeError, ValueError) as error:
+                manifest = {"status": "retry", "pages": [], "error": str(error)}
             write_json(target, {"source": source, "chapterId": identifier, "titleId": record["id"],
                                 "url": chapter.get("url"), **manifest})
             count += 1

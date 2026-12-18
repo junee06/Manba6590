@@ -40,13 +40,19 @@ on:
         description: Optional WeebCentral latest-updates offset for metadata mode
         required: false
         type: string
+      auto_continue:
+        description: Automatically resume unfinished catalog work after successful checkpoints
+        type: boolean
+        default: true
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: mangadb-catalog-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   plan:
@@ -76,12 +82,14 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         source: ${{ fromJSON(needs.plan.outputs.sources) }}
     steps:
       - uses: actions/checkout@v4
         with:
           token: ${{ secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          ref: ${{ github.ref_name }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -93,49 +101,108 @@ jobs:
           LIMIT: ${{ inputs.limit || '0' }}
           REFRESH: ${{ inputs.refresh }}
           WEEB_LATEST_OFFSET: ${{ inputs.weeb_latest_offset }}
+          BRANCH: ${{ github.ref_name }}
         run: |
           if [[ ! "$MAX_MINUTES" =~ ^[1-9][0-9]{0,2}$ ]] || (( MAX_MINUTES > 330 )); then
             echo 'max_minutes must be between 1 and 330' >&2
             exit 1
           fi
-          args=(--max-minutes "$MAX_MINUTES" --limit "$LIMIT")
-          if [[ "$REFRESH" == true && ( "$MODE" == catalog || "$MODE" == metadata || ( "$MODE" == details && "$SOURCE" != mangaball ) ) ]]; then args+=(--refresh); fi
-
-          if [[ "$MODE" == metadata ]]; then
-            if [[ -n "$WEEB_LATEST_OFFSET" ]]; then
-              python -m pip install -r requirements.txt
-              args+=(--weeb-latest-offset "$WEEB_LATEST_OFFSET")
-            fi
-            if [[ -f mapping-overrides.json ]]; then args+=(--overrides mapping-overrides.json); fi
-            python src/enrich.py --source "$SOURCE" "${args[@]}"
-          elif [[ "$SOURCE" == mangaball ]]; then
-            case "$MODE" in
-              catalog) args+=(--catalog-only) ;;
-              details) args+=(--titles-only) ;;
-              chapters) args+=(--chapters-only) ;;
-              genre_discovery) args+=(--discover-genres) ;;
-            esac
-            python src/scrape.py "${args[@]}"
-          else
+          if [[ "$SOURCE" != mangaball && "$MODE" != metadata ]] || [[ "$MODE" == metadata && -n "$WEEB_LATEST_OFFSET" ]]; then
             python -m pip install -r requirements.txt
-            python src/reader_sources.py --source "$SOURCE" --stage "$MODE" "${args[@]}"
+          fi
+          run_stage() {
+            local run_minutes="$1"
+            local args=(--max-minutes "$run_minutes" --limit "$LIMIT")
+            if [[ "$REFRESH" == true && ( "$MODE" == catalog || "$MODE" == metadata || ( "$MODE" == details && "$SOURCE" != mangaball ) ) ]]; then args+=(--refresh); fi
+            if [[ "$MODE" == metadata ]]; then
+              if [[ -n "$WEEB_LATEST_OFFSET" ]]; then args+=(--weeb-latest-offset "$WEEB_LATEST_OFFSET"); fi
+              if [[ -f mapping-overrides.json ]]; then args+=(--overrides mapping-overrides.json); fi
+              python src/enrich.py --source "$SOURCE" "${args[@]}"
+            elif [[ "$SOURCE" == mangaball ]]; then
+              case "$MODE" in
+                catalog) args+=(--catalog-only) ;;
+                details) args+=(--titles-only) ;;
+                chapters) args+=(--chapters-only) ;;
+                genre_discovery) args+=(--discover-genres) ;;
+              esac
+              python src/scrape.py "${args[@]}"
+            else
+              python src/reader_sources.py --source "$SOURCE" --stage "$MODE" "${args[@]}"
+            fi
+          }
+
+          if [[ "$MODE" == catalog && "$LIMIT" == 0 ]]; then
+            end_time=$((SECONDS + MAX_MINUTES * 60))
+            while (( SECONDS < end_time )); do
+              remaining=$(((end_time - SECONDS + 59) / 60))
+              chunk=$((remaining < 30 ? remaining : 30))
+              result=0
+              run_stage "$chunk" || result=$?
+              bash scripts/sync_progress.sh "$SOURCE" "$MODE" "$BRANCH"
+              if [[ "$result" != 0 ]]; then exit "$result"; fi
+              if python src/catalog_status.py --source "$SOURCE"; then break; fi
+              REFRESH=false
+            done
+          else
+            run_stage "$MAX_MINUTES"
           fi
       - name: Commit and push progress
+        id: sync
         if: ${{ !cancelled() && github.ref_type == 'branch' }}
         env:
           BRANCH: ${{ github.ref_name }}
           SOURCE: ${{ matrix.source }}
           MODE: ${{ needs.plan.outputs.mode }}
         run: |
-          if [[ ! -d data ]]; then exit 0; fi
-          git add -- data
-          if git diff --cached --quiet; then exit 0; fi
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m "Sync MangaDB $SOURCE $MODE progress [skip ci]"
-          for attempt in 1 2 3 4 5; do
-            git pull --rebase origin "$BRANCH"
-            if git push origin "HEAD:refs/heads/$BRANCH"; then exit 0; fi
-            sleep $((attempt * 5))
-          done
-          exit 1
+          bash scripts/sync_progress.sh "$SOURCE" "$MODE" "$BRANCH"
+      - name: Export unpushed checkpoint
+        if: ${{ !cancelled() && steps.sync.outcome == 'failure' }}
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          base=$(git merge-base HEAD "origin/$BRANCH")
+          git format-patch --binary --stdout "$base..HEAD" > "$RUNNER_TEMP/mangadb-recovery.patch"
+      - name: Upload recovery checkpoint
+        if: ${{ !cancelled() && steps.sync.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mangadb-recovery-${{ matrix.source }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mangadb-recovery.patch
+          retention-days: 7
+
+  continue_catalog:
+    needs: [plan, crawl]
+    if: ${{ needs.plan.outputs.mode == 'catalog' && needs.crawl.result == 'success' && !cancelled() && (github.event_name == 'schedule' || inputs.auto_continue) && (inputs.limit || '0') == '0' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check saved catalogs and dispatch unfinished sources
+        env:
+          GH_TOKEN: ${{ secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          SOURCE: ${{ inputs.source || 'all' }}
+          MAX_MINUTES: ${{ inputs.max_minutes || '90' }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          pending=$(python src/catalog_status.py --source "$SOURCE" --pending)
+          if [[ -z "$pending" ]]; then
+            python src/catalog_status.py --source "$SOURCE"
+            exit 0
+          fi
+          echo "Continuing: $pending"
+          if [[ "$SOURCE" == all ]]; then
+            # All four may run together while completed sources exit immediately.
+            # A paused source is left to the daily scheduled retry.
+            report=$(python src/catalog_status.py --source all || true)
+            if python -c 'import json,sys; sys.exit(0 if any(x["paused"] for x in json.load(sys.stdin).values()) else 1)' <<< "$report"; then
+              for source in $pending; do
+                gh workflow run mangadb_catalog.yml --ref "$BRANCH" -f mode=catalog -f source="$source" -f max_minutes="$MAX_MINUTES" -f limit=0 -f refresh=false -f auto_continue=true
+              done
+              exit 0
+            fi
+          fi
+          gh workflow run mangadb_catalog.yml --ref "$BRANCH" -f mode=catalog -f source="$SOURCE" -f max_minutes="$MAX_MINUTES" -f limit=0 -f refresh=false -f auto_continue=true

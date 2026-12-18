@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from enrich import MATCH_VERSION, Enrichment, link_catalogs, mapping_path, select
+from enrich import MATCH_VERSION, Enrichment, external_ids, link_catalogs, mapping_path, select
 from scrape import read_json, write_json
 
 
@@ -76,6 +76,29 @@ class MatchTests(unittest.TestCase):
                 })
             link_catalogs(data)
             self.assertEqual(read_json(data / "metadata/crosslinks.json", None), {})
+
+    def test_weebcentral_id_case_does_not_block_a_cross_catalog_link(self):
+        native_id = "01J76XY7E9FNDZ1DBBM6PBJPFK"
+        self.assertEqual(external_ids([
+            f"https://weebcentral.com/series/{native_id.lower()}",
+            f"https://weebcentral.com/series/{native_id}",
+        ]), {"weebcentral": native_id})
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            title = {"names": ["One Piece"]}
+            for source, identifier, crosswalk in (
+                ("mangaball", "ball", native_id.lower()),
+                ("weebcentral", native_id, native_id),
+            ):
+                write_json(mapping_path(data, source, identifier), {
+                    "match_version": MATCH_VERSION,
+                    "title": {**title, "id": identifier},
+                    "providers": {"anilist": {"status": "linked", "id": "30013"},
+                                  "weebcentral": {"status": "linked", "id": crosswalk}},
+                })
+            link_catalogs(data)
+            links = read_json(data / "metadata/crosslinks.json", {})
+            self.assertEqual(links["anilist:30013"]["weebcentral"], [native_id])
 
 
 if __name__ == "__main__":

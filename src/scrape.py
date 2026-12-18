@@ -9,7 +9,9 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from http_client import download
 
 BASE = "https://mangaball.net"
 API = "https://api.mangaball.net/api/v1"
@@ -49,13 +51,11 @@ class Client:
             headers = {"User-Agent": AGENT}
             if payload is not None:
                 headers["Content-Type"] = "application/json"
-            with urlopen(Request(url, data=None if payload is None else json.dumps(payload).encode(),
-                                 headers=headers), timeout=25) as response:
-                if response.headers.get("Cf-Mitigated") == "challenge":
-                    raise RuntimeError(f"Cloudflare challenge at {url}")
-                if urlsplit(response.url).netloc not in hostnames:
-                    raise RuntimeError(f"Unexpected redirect from {url}")
-                return response.read()
+            body, _, final_url = download(Request(url, data=None if payload is None else json.dumps(payload).encode(),
+                                                  headers=headers))
+            if urlsplit(final_url).netloc not in hostnames:
+                raise RuntimeError(f"Unexpected redirect from {url}")
+            return body
         finally:
             self.next_request = time.monotonic() + self.delay
 

@@ -14,7 +14,7 @@ from scrape import read_json, write_json
 
 PROVIDERS = ("mangabaka", "kitsu", "mangaupdates")
 READING_SOURCES = ("mangaball", "weebcentral", "mangadex", "manganato")
-MATCH_VERSION = 3
+MATCH_VERSION = 4
 FORMAT = {"manga", "manhwa", "manhua", "novel", "oneshot", "doujinshi", "oel", "comic"}
 COUNTRY_FORMAT = {"japan": "manga", "south korea": "manhwa", "china": "manhua"}
 LANGUAGE_FORMAT = {"ja": "manga", "ko": "manhwa", "zh": "manhua"}
@@ -93,6 +93,15 @@ def urls_in(value):
             yield from urls_in(child)
 
 
+def canonical_id(provider, value):
+    value = str(value)
+    if provider == "weebcentral":
+        return value.upper()
+    if provider == "mangadex":
+        return value.lower()
+    return value
+
+
 def external_ids(values):
     patterns = {
         "anilist": r"https?://(?:www\.)?anilist\.co/manga/(\d+)(?=[/?#]|$)",
@@ -107,10 +116,12 @@ def external_ids(values):
     }
     found = {}
     for provider, pattern in patterns.items():
-        ids = {match[1] for url in values if (match := re.match(pattern, url, re.I))}
+        ids = {canonical_id(provider, match[1]) for url in values if (match := re.match(pattern, url, re.I))}
         if len(ids) == 1:
             value = ids.pop()
-            found[provider] = str(int(value, 36)) if provider == "mangaupdates" else value
+            if provider == "mangaupdates":
+                value = str(int(value, 36))
+            found[provider] = value
     return found
 
 
@@ -224,6 +235,7 @@ def malsync_candidates(payload):
 class Enrichment:
     def __init__(self, api, data, overrides):
         self.api, self.data, self.overrides = api, data, overrides
+        self.malsync_error = None
 
     def detail(self, provider, identifier):
         if not re.fullmatch(r"[A-Za-z0-9]+", identifier):
@@ -254,14 +266,18 @@ class Enrichment:
 
     def reading_candidates(self, title, result, mal):
         if not mal or not str(mal).isdecimal():
-            return {}
+            return {}, None
         path = self.data / "metadata" / "malsync" / f"{mal}.json"
         candidates = read_json(path, None)
         if candidates is None:
+            if self.malsync_error:
+                return {}, self.malsync_error
             try:
                 payload = self.api.request(f"https://api.malsync.moe/mal/manga/{mal}", missing=True)
-            except (OSError, ValueError, RuntimeError):
-                return {}
+            except (OSError, ValueError, RuntimeError) as error:
+                self.malsync_error = str(error)
+                print(f"MALSync unavailable for this run: {error}", flush=True)
+                return {}, self.malsync_error
             candidates = malsync_candidates(payload or {})
             write_json(path, candidates)
         authors = [title.get("authors")] + [
@@ -276,6 +292,7 @@ class Enrichment:
                 identifier = option["id"]
                 if not re.fullmatch(r"[A-Za-z0-9_.-]+", identifier) or identifier in {".", ".."}:
                     continue
+                identifier = canonical_id(source, identifier)
                 target = read_json(self.data / source / "titles" / identifier[:2] / f"{identifier}.json", {})
                 if not target.get("title"):
                     continue
@@ -283,15 +300,15 @@ class Enrichment:
                                    "aliases": names(target.get("alternateTitles")), "type": target.get("type"),
                                    "year": target.get("year"), "authors": target.get("author")})
                 if evidence["title"] and evidence["author"] and not evidence["format_conflict"] and not evidence["year_conflict"]:
-                    corroborated.add(identifier)
+                    corroborated.add(target["id"])
             if len(corroborated) == 1:
                 result[source] = {"status": "linked", "id": corroborated.pop(), "method": "malsync_corroborated"}
-        return candidates
+        return candidates, None
 
     def map(self, title):
         local_key = f"{title['source']}:{title['id']}"
-        links = {key: (value, "catalog_link") for key, value in title["links"].items()}
-        links.update({key: (str(value), "override") for key, value in self.overrides.get(local_key, {}).items()})
+        links = {key: (canonical_id(key, value), "catalog_link") for key, value in title["links"].items()}
+        links.update({key: (canonical_id(key, value), "override") for key, value in self.overrides.get(local_key, {}).items()})
         conflicts = []
         if "mangabaka" not in links:
             reverse = {}
@@ -351,15 +368,16 @@ class Enrichment:
         ani = links.get("anilist")
         result["anilist"] = ({"status": "linked", "id": ani[0], "method": ani[1],
                               "url": f"https://anilist.co/manga/{ani[0]}"} if ani else {"status": "unmatched"})
-        links.setdefault(title["source"], (title["id"], "native_source"))
+        links.setdefault(title["source"], (canonical_id(title["source"], title["id"]), "native_source"))
         for provider in ("myanimelist", *READING_SOURCES):
             if provider in links:
                 identifier, method = links[provider]
                 result[provider] = {"status": "linked", "id": identifier, "method": method}
-        candidates = self.reading_candidates(title, result, links.get("myanimelist", (None,))[0]) if not conflicts else {}
+        candidates, candidate_error = self.reading_candidates(title, result, links.get("myanimelist", (None,))[0]) if not conflicts else ({}, None)
         return {"match_version": MATCH_VERSION,
                 "title": {key: title[key] for key in ("source", "id", "url", "names", "type", "year")},
-                "providers": result, "reading_candidates": candidates, "conflicts": conflicts, "attribution": ATTRIBUTION}
+                "providers": result, "reading_candidates": candidates, "reading_candidates_error": candidate_error,
+                "conflicts": conflicts, "attribution": ATTRIBUTION}
 
 
 def mapping_path(data, source, identifier):
@@ -380,10 +398,11 @@ def link_catalogs(data):
             ids = {}
             for provider, match in mapping["providers"].items():
                 if match["status"] in {"matched", "linked"}:
-                    key = f"{provider}:{match['id']}"
+                    identifier_value = canonical_id(provider, match["id"])
+                    key = f"{provider}:{identifier_value}"
                     if provider != "myanimelist":
                         links.setdefault(key, {}).setdefault(source, []).append(identifier)
-                    ids[provider] = match["id"]
+                    ids[provider] = identifier_value
             provider_ids[source, identifier] = ids
     joined = {}
     for key, values in sorted(links.items()):
@@ -433,25 +452,38 @@ def enrich(args):
             streams.append(saved_source_titles(data, source, wanted))
     completed = 0
     seen = set()
-    for items in itertools.zip_longest(*streams):
-        for source, item in zip(selected, items):
-            if item is None:
-                continue
-            seen.add(item["id"])
-            if time.monotonic() >= deadline or (args.limit and completed >= args.limit):
-                link_catalogs(data)
-                return
-            path = mapping_path(data, source, item["id"])
-            refresh = args.refresh or (source == "weebcentral" and args.weeb_latest_offset is not None)
-            if not refresh and read_json(path, {}).get("match_version") == MATCH_VERSION:
-                continue
-            title = weeb_title(weeb, data, item, refresh) if source == "weebcentral" and weeb else item
-            mapping = enrichment.map(title)
-            write_json(path, mapping)
-            completed += 1
-            statuses = ", ".join(f"{name}={value['status']}" for name, value in mapping["providers"].items())
-            print(f"{source}:{item['id']} {statuses}", flush=True)
-    link_catalogs(data)
+    try:
+        for items in itertools.zip_longest(*streams):
+            for source, item in zip(selected, items):
+                if item is None:
+                    continue
+                identifier = item["id"]
+                seen.add(identifier)
+                if time.monotonic() >= deadline or (args.limit and completed >= args.limit):
+                    return
+                path = mapping_path(data, source, identifier)
+                failure = data / "metadata" / "failures" / source / identifier[:2] / f"{identifier}.json"
+                refresh = args.refresh or (source == "weebcentral" and args.weeb_latest_offset is not None)
+                existing = read_json(path, {})
+                if not refresh and existing.get("match_version") == MATCH_VERSION and not (
+                    existing.get("reading_candidates_error") or failure.exists()
+                ):
+                    continue
+                try:
+                    title = weeb_title(weeb, data, item, refresh) if source == "weebcentral" and weeb else item
+                    mapping = enrichment.map(title)
+                    write_json(path, mapping)
+                    failure.unlink(missing_ok=True)
+                    statuses = ", ".join(f"{name}={value['status']}" for name, value in mapping["providers"].items())
+                    print(f"{source}:{identifier} {statuses}", flush=True)
+                except (ValueError, KeyError, TypeError) as error:
+                    previous = read_json(failure, {})
+                    write_json(failure, {"source": source, "id": identifier, "error": str(error),
+                                         "attempts": previous.get("attempts", 0) + 1})
+                    print(f"Metadata record {source}:{identifier} deferred: {error}", flush=True)
+                completed += 1
+    finally:
+        link_catalogs(data)
     if wanted - seen:
         raise RuntimeError(f"Requested title IDs are missing from the selected catalog: {', '.join(sorted(wanted - seen))}")
 

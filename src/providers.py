@@ -3,7 +3,9 @@ import re
 import time
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from http_client import download
 
 BAKA = "https://api.mangabaka.org"
 KITSU = "https://kitsu.app/api/edge"
@@ -46,13 +48,14 @@ class Api:
             headers["Content-Type"] = "application/json"
         time.sleep(max(0, self.next_request - time.monotonic()))
         try:
-            with urlopen(Request(url, None if payload is None else json.dumps(payload).encode(), headers),
-                         timeout=25) as response:
-                if response.headers.get("Cf-Mitigated") == "challenge":
-                    raise RuntimeError(f"Cloudflare challenge at {url}")
-                if accept == "text/html":
-                    return response.read().decode(response.headers.get_content_charset() or "utf-8")
-                return json.load(response)
+            body, response_headers, _ = download(
+                Request(url, None if payload is None else json.dumps(payload).encode(), headers))
+            if accept == "text/html":
+                return body.decode(response_headers.get_content_charset() or "utf-8")
+            try:
+                return json.loads(body)
+            except (ValueError, UnicodeError) as error:
+                raise RuntimeError(f"Unexpected non-JSON response from {url}") from error
         except HTTPError as error:
             if missing and error.code == 404:
                 return None

@@ -1,6 +1,6 @@
 # MangaDB GHA
 
-Place this directory's contents at the root of a GitHub repository, as with the other standalone GHA scrapers. Run **MangaDB Catalog Builder** from the Actions tab. Select the stage and source, or select `all` to run the four independent source workers in parallel. The scheduled job resumes catalog discovery daily. The workflow commits resumable JSON data and needs write access to the branch.
+Place this directory's contents at the root of a GitHub repository, as with the other standalone GHA scrapers. Run **MangaDB Catalog Builder** from the Actions tab. Select the stage and source, or select `all` to run up to four independent source workers in parallel. The scheduled job resumes catalog discovery daily. Unlimited catalog runs also synchronize after each 30-minute segment and automatically dispatch unfinished sources after a successful run. A paused or failed source retains its checkpoint for the next scheduled or manual run. The workflow needs write access to the branch.
 
 ## Reading providers
 
@@ -38,6 +38,8 @@ python src/reader_sources.py --source mangadex --stage pages --chapter-id <chapt
 ```
 
 In Actions choose `mode` and `source`. For a catalog-first run, use `mode: catalog`, `source: all`, and leave refresh disabled when resuming. Other stages are dispatched after catalog discovery finishes. Metadata mapping runs in one job because it shares provider caches and crosslinks. MangaDex page-stage records keep the official resolver, since at-home image servers provide temporary delivery locations. A specific chapter resolution prints current URLs on demand. No image files are downloaded.
+
+Each worker stages only its own source files, fetches the latest branch, rebases, and retries ordinary pushes. Failed syncs preserve an unpushed checkpoint patch as a recovery artifact. Read-only requests retry transient network and server failures and honor short Retry-After intervals. Long rate-limit waits and access failures stop or pause the affected source rather than creating an infinite retry loop. `python src/catalog_status.py` displays the committed counts and resume checkpoints.
 
 ## MangaBall collection
 
@@ -79,6 +81,8 @@ python src/enrich.py --source weebcentral --weeb-latest-offset 242 --limit 5
 For GitHub Actions, select `metadata` mode and select one reading source or `all` to match saved title records. Set `weeb_latest_offset` when you specifically want to refresh titles from one `/latest-updates/{offset}` fragment.
 
 The mapping prefers provider IDs published by the catalog or by MangaBaka and flags disagreements between those IDs. A search can auto-match only when one exact title or alias candidate also agrees on author, format, and publication year. MALSync maps known MyAnimeList IDs to candidate reading sources; saved title and author metadata must corroborate a candidate before linking it. Weak matches remain in review, and multiple plausible candidates remain ambiguous. Cross-catalog joins require agreement on shared provider IDs. Existing mappings are rechecked when the matching rules change.
+
+Malformed individual metadata records are deferred under `data/metadata/failures/` and retried on later runs. A temporary MALSync outage preserves the confirmed metadata and marks its candidate lookup for retry.
 
 For reviewed exceptions, put IDs in `mapping-overrides.json` and run metadata mode with refresh enabled. For example, a key can be `"weebcentral:<series-id>"` and its value can be `{"mangabaka":"1995","kitsu":"56355","anilist":"118586"}`.
 
