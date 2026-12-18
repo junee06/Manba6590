@@ -28,6 +28,8 @@ SITEMAPS = {
 }
 TITLE_ROUTES = {"comix": "/title/", "comick": "/comic/", "manganato": "/manga/"}
 RATINGS = [("contentRating[]", rating) for rating in ("safe", "suggestive", "erotica", "pornographic")]
+MANGADEX_WINDOW = 5000
+MANGADEX_MAX_WINDOW = 9500
 COUNTRIES = {"japan": "manga", "jp": "manga", "ja": "manga", "kr": "manhwa", "ko": "manhwa",
              "cn": "manhua", "zh": "manhua", "hk": "manhua"}
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
@@ -201,20 +203,37 @@ def save_title(data, source, row):
     write_json(path, {**previous, **row})
 
 
-def advance_time(cursor, rows, limit, total, *, key="createdAt"):
+def next_time_window(cursor):
+    timestamp = cursor.get("last_created_at")
+    if not timestamp:
+        return None
+    last = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    since = (last - timedelta(seconds=1)).replace(tzinfo=None).isoformat(timespec="seconds")
+    if cursor.get("since") and since <= cursor["since"]:
+        return None
+    return {"since": since, "offset": 0}
+
+
+def advance_time(cursor, rows, total, *, key="createdAt"):
     """Overlap the MangaDex time windows by one second to retain timestamp ties."""
     offset = cursor.get("offset", 0)
     if offset + len(rows) >= total:
         return None
     if not rows:
         raise RuntimeError("MangaDex returned an empty nonterminal page")
-    if offset + limit < 9500:
-        return {**cursor, "offset": offset + len(rows)}
-    last = datetime.fromisoformat(rows[-1]["attributes"][key].replace("Z", "+00:00"))
-    since = (last - timedelta(seconds=1)).replace(tzinfo=None).isoformat(timespec="seconds")
-    if cursor.get("since") and since <= cursor["since"]:
-        raise RuntimeError("MangaDex time window cannot advance safely")
-    return {"since": since, "offset": 0}
+    updated = {**cursor, "offset": offset + len(rows), "last_created_at": rows[-1]["attributes"][key]}
+    if updated["offset"] < MANGADEX_WINDOW:
+        return updated
+    rollover = next_time_window(updated)
+    if rollover:
+        return rollover
+    if updated["offset"] < MANGADEX_MAX_WINDOW:
+        return updated
+    raise RuntimeError("MangaDex time window cannot advance safely")
+
+
+class MangaDexBadRequest(RuntimeError):
+    pass
 
 
 def mangadex_page(api, endpoint, cursor, limit, includes):
@@ -222,10 +241,27 @@ def mangadex_page(api, endpoint, cursor, limit, includes):
     params += RATINGS + [("includes[]", item) for item in includes]
     if cursor.get("since"):
         params.append(("createdAtSince", cursor["since"]))
-    payload = api.request(MD + endpoint, params=params)
+    for attempt in range(3):
+        try:
+            payload = api.request(MD + endpoint, params=params)
+            break
+        except HTTPError as error:
+            if error.code != 400:
+                raise
+            try:
+                body = json.loads(error.read(2000))
+                reason = "; ".join(str(item.get("detail") or item.get("title") or "")
+                                   for item in body.get("errors", []) if isinstance(item, dict))
+            except (ValueError, AttributeError):
+                reason = ""
+            print(f"MangaDex HTTP 400 at {cursor}: {reason[:400] or 'Bad Request'}", flush=True)
+            if attempt == 2:
+                raise MangaDexBadRequest(f"MangaDex HTTP 400 at {cursor}") from error
+            error.close()
+            time.sleep((attempt + 1) * 5)
     if payload.get("result") != "ok" or not isinstance(payload.get("data"), list):
         raise RuntimeError("Unexpected MangaDex collection")
-    return payload["data"], advance_time(cursor, payload["data"], limit, payload["total"]), payload["total"]
+    return payload["data"], advance_time(cursor, payload["data"], payload["total"]), payload["total"]
 
 
 def catalog_dex(api, data, deadline, limit, refresh=False):
@@ -237,7 +273,22 @@ def catalog_dex(api, data, deadline, limit, refresh=False):
         write_json(path, state)
     count = 0
     while not state["complete"] and time.monotonic() < deadline and (not limit or count < limit):
-        rows, cursor, total = mangadex_page(api, "/manga", state["cursor"], 100, ["author", "artist", "cover_art"])
+        try:
+            rows, cursor, total = mangadex_page(api, "/manga", state["cursor"], 100, ["author", "artist", "cover_art"])
+        except MangaDexBadRequest as error:
+            rollover = next_time_window(state["cursor"])
+            if not rollover:
+                state["last_error"] = str(error)
+                write_json(path, state)
+                raise
+            state["cursor"] = rollover
+            write_json(path, state)
+            print(f"Resuming MangaDex from the last saved timestamp: {rollover}", flush=True)
+            continue
+        except (OSError, RuntimeError) as error:
+            state["last_error"] = str(error)
+            write_json(path, state)
+            raise
         if not state["cursor"].get("since"):
             state["reported_total"] = total
         for row in rows:
@@ -246,6 +297,7 @@ def catalog_dex(api, data, deadline, limit, refresh=False):
             save_title(data, "mangadex", record)
             state["titles"][record["id"]] = record["url"]
         state.update(cursor=cursor, complete=cursor is None)
+        state.pop("last_error", None)
         write_json(path, state)
         count += 1
         print(f"MangaDex catalog: {len(state['titles'])} unique title IDs; next {cursor}", flush=True)
@@ -381,7 +433,13 @@ def chapter_row(identifier, url, details, number=None, name=None, date=None, lan
 def chapter_page(api, source, record, cursor):
     identifier = record["id"]
     if source == "mangadex":
-        rows, next_cursor, _ = mangadex_page(api, f"/manga/{identifier}/feed", cursor, 500, ["scanlation_group"])
+        try:
+            rows, next_cursor, _ = mangadex_page(api, f"/manga/{identifier}/feed", cursor, 500, ["scanlation_group"])
+        except MangaDexBadRequest:
+            rollover = next_time_window(cursor)
+            if not rollover:
+                raise
+            return [], rollover, "api"
         return [chapter_row(row["id"], "https://mangadex.org/chapter/" + row["id"], row,
                             row["attributes"].get("chapter"), row["attributes"].get("title"),
                             row["attributes"].get("publishAt"), row["attributes"].get("translatedLanguage"))

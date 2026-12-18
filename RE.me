@@ -22,7 +22,7 @@ Run the stages in this order:
 4. `chapters` collects the available chapter releases and translations.
 5. `pages` collects reading references or page manifests.
 
-MangaBall uses its recently updated API with sitemap and genre fallback. MangaDex uses 100-title chronological API pages and overlapping time windows to avoid its offset ceiling. MangaNato indexes all title sitemaps before fetching any individual title. WeebCentral first indexes its public sitemap, then traverses the search form's actual `Alphabet` sort in 32-title offsets until its explicit end-of-results marker. Search supplements the sitemap and also works if the sitemap is unavailable. The two sources are deduplicated by native series ID.
+MangaBall uses its recently updated API with sitemap and genre fallback. MangaDex uses 100-title chronological API pages and overlapping time windows, normally rolling over at 5,000 rows to avoid deep offsets. It records the last successful creation timestamp and can retry an unexpected HTTP 400 or continue from that saved boundary if the offset repeatedly fails. MangaNato indexes all title sitemaps before fetching any individual title. WeebCentral first indexes its public sitemap, then traverses the search form's actual `Alphabet` sort in 32-title offsets until its explicit end-of-results marker. Search supplements the sitemap and also works if the sitemap is unavailable. The sources are deduplicated by native series ID.
 
 Install the HTML parser for non-MangaBall providers and run each stage independently. Catalog and chapter stages retain resume checkpoints.
 

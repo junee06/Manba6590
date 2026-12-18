@@ -24,7 +24,8 @@ def catalog_status(data, source):
                 "error": problem}
     state = read_json(data / source / "catalog.json", {"titles": {}})
     return {"count": len(state.get("titles", {})), "expected": state.get("reported_total") or state.get("sitemap_total"),
-            "complete": bool(state.get("complete")), "paused": False,
+            "complete": bool(state.get("complete")), "paused": bool(state.get("last_error")) and not state.get("complete"),
+            "error": state.get("last_error"),
             "cursor": state.get("cursor", state.get("offset", state.get("shard")))}
 
 

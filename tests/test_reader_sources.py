@@ -1,12 +1,16 @@
 import sys
+import io
 import tempfile
 import unittest
+from urllib.error import HTTPError
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from enrich import MATCH_VERSION, link_catalogs, malsync_candidates, mapping_path
-from reader_sources import advance_time, catalog_sitemap, catalog_weeb, page_manifest, provider_ids
+from reader_sources import (MangaDexBadRequest, advance_time, catalog_dex, catalog_sitemap, catalog_weeb,
+                            mangadex_page, next_time_window, page_manifest, provider_ids)
 from scrape import read_json, write_json
 
 
@@ -73,10 +77,41 @@ class ReaderSourceTests(unittest.TestCase):
 
     def test_mangadex_window_overlaps_boundary(self):
         rows = [{"attributes": {"createdAt": "2020-03-01T00:00:00+00:00"}}]
-        cursor = advance_time({"offset": 9400}, rows, 100, 30000)
+        cursor = advance_time({"offset": 4999}, rows, 30000)
         self.assertEqual(cursor, {"offset": 0, "since": "2020-02-29T23:59:59"})
         with self.assertRaises(RuntimeError):
-            advance_time({"offset": 9400, "since": cursor["since"]}, rows, 100, 30000)
+            advance_time({"offset": 9499, "since": cursor["since"]}, rows, 30000)
+
+    def test_mangadex_retries_an_unexpected_bad_request_at_same_cursor(self):
+        row = {"attributes": {"createdAt": "2019-02-16T10:06:09+00:00"}}
+        error = HTTPError("https://api.mangadex.org/manga", 400, "Bad Request", {}, io.BytesIO(b"{}"))
+        class Api:
+            def request(self, url, params):
+                self.params = params
+                return self.response()
+        api = Api()
+        with patch.object(api, "response", create=True, side_effect=[
+            error, {"result": "ok", "data": [row], "total": 100000}
+        ]) as response:
+            with patch("reader_sources.time.sleep"):
+                rows, cursor, _ = mangadex_page(api, "/manga", {"offset": 8200}, 100, [])
+        self.assertEqual(response.call_count, 2)
+        self.assertEqual(rows, [row])
+        self.assertEqual(cursor, {"offset": 0, "since": "2019-02-16T10:06:08"})
+
+    def test_mangadex_rolls_from_saved_timestamp_after_persistent_400(self):
+        old_cursor = {"offset": 8200, "since": "2018-08-16T06:13:51",
+                      "last_created_at": "2019-02-14T04:48:24+00:00"}
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            path = data / "mangadex/catalog.json"
+            write_json(path, {"cursor": old_cursor, "complete": False, "titles": {"old": "url"}})
+            with patch("reader_sources.mangadex_page", side_effect=[MangaDexBadRequest("400"), ([], None, 1)]) as page:
+                catalog_dex(None, data, float("inf"), 1)
+            self.assertEqual(page.call_args_list[1].args[2], next_time_window(old_cursor))
+            state = read_json(path, {})
+            self.assertTrue(state["complete"])
+            self.assertEqual(state["titles"], {"old": "url"})
 
     def test_mangadex_resolver_is_not_a_permanent_image_url(self):
         manifest = page_manifest(None, "mangadex", {"id": "chapter"})
