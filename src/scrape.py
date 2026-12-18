@@ -397,8 +397,16 @@ def scrape(args):
                 except (OSError, ValueError, RuntimeError, ET.ParseError) as error:
                     print(f"Sitemap fallback unavailable: {error}", flush=True)
             if not exhausted():
-                processed += discover_genres(client, args.data, deadline,
-                                             args.limit - processed if args.limit else 0)
+                try:
+                    processed += discover_genres(client, args.data, deadline,
+                                                 args.limit - processed if args.limit else 0)
+                    catalog["api_scan"].pop("fallback_error", None)
+                except (OSError, ValueError, RuntimeError, ET.ParseError) as error:
+                    catalog["api_scan"]["fallback_error"] = str(error)
+                    print(f"Public discovery fallback paused: {error}", flush=True)
+                    write_json(catalog_path, catalog)
+                    return
+                write_json(catalog_path, catalog)
         genres = read_json(args.data / "genre-catalog.json", {"titles": {}})
         titles = catalog["titles"] | genres["titles"]
     generation = catalog["generation"]

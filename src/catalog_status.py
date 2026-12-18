@@ -17,10 +17,11 @@ def catalog_status(data, source):
         expected = api.get("reported_total") or 0
         fallback_done = bool(genres.get("genres")) and genres.get("genre_index", 0) >= len(genres["genres"])
         complete = bool(api.get("complete") and (count >= expected or fallback_done))
-        paused = bool(api.get("last_error")) and not complete
+        problem = api.get("last_error") or api.get("fallback_error")
+        paused = bool(problem) and not complete
         return {"count": count, "expected": expected, "complete": complete, "paused": paused,
                 "coverage_gap": max(0, expected - count), "next_page": api.get("next_page", 1),
-                "error": api.get("last_error")}
+                "error": problem}
     state = read_json(data / source / "catalog.json", {"titles": {}})
     return {"count": len(state.get("titles", {})), "expected": state.get("reported_total") or state.get("sitemap_total"),
             "complete": bool(state.get("complete")), "paused": False,
@@ -32,11 +33,13 @@ def main():
     parser.add_argument("--data", type=Path, default=Path("data"))
     parser.add_argument("--source", choices=("all", *SOURCES), default="all")
     parser.add_argument("--pending", action="store_true", help="Print sources eligible for immediate continuation.")
+    parser.add_argument("--include-paused", action="store_true", help="Include paused sources for scheduled retry.")
     args = parser.parse_args()
     selected = SOURCES if args.source == "all" else (args.source,)
     statuses = {source: catalog_status(args.data, source) for source in selected}
     if args.pending:
-        print(" ".join(source for source, state in statuses.items() if not state["complete"] and not state["paused"]))
+        print(" ".join(source for source, state in statuses.items()
+                       if not state["complete"] and (args.include_paused or not state["paused"])))
         return 0
     print(json.dumps(statuses, indent=2))
     return 0 if all(state["complete"] or state["paused"] for state in statuses.values()) else 1

@@ -54,3 +54,16 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse(status["complete"])
             self.assertTrue(status["paused"])
             self.assertEqual(status["next_page"], 2)
+
+    def test_failed_fallback_keeps_an_incomplete_catalog_paused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            write_json(data / "catalog.json", {
+                "titles": {"one": "url"},
+                "api_scan": {"complete": True, "reported_total": 2, "next_page": 2,
+                             "fallback_error": "HTTP 403"},
+            })
+            status = catalog_status(data, "mangaball")
+            self.assertFalse(status["complete"])
+            self.assertTrue(status["paused"])
+            self.assertEqual(status["coverage_gap"], 1)

@@ -41,6 +41,8 @@ In Actions choose `mode` and `source`. For a catalog-first run, use `mode: catal
 
 Each worker stages only its own source files, fetches the latest branch, rebases, and retries ordinary pushes. Failed syncs preserve an unpushed checkpoint patch as a recovery artifact. Read-only requests retry transient network and server failures and honor short Retry-After intervals. Long rate-limit waits and access failures stop or pause the affected source rather than creating an infinite retry loop. `python src/catalog_status.py` displays the committed counts and resume checkpoints.
 
+An `all` catalog run skips completed and paused sources. The scheduled run retries paused sources, and an explicit single-source dispatch can retry one sooner. MangaBall returned HTTP 403 from GitHub's hosted runners during the live smoke test; its checkpoint was saved while the other workers completed normally.
+
 ## MangaBall collection
 
 Python 3.12 and its standard library are enough for the MangaBall catalog crawl.

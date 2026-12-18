@@ -60,24 +60,41 @@ jobs:
     outputs:
       sources: ${{ steps.matrix.outputs.sources }}
       mode: ${{ steps.matrix.outputs.mode }}
+      has_work: ${{ steps.matrix.outputs.has_work }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - id: matrix
         env:
           MODE: ${{ inputs.mode || 'catalog' }}
           SOURCE: ${{ inputs.source || 'all' }}
+          REFRESH: ${{ inputs.refresh }}
+          SCHEDULED: ${{ github.event_name == 'schedule' }}
         run: |
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
           if [[ "$MODE" == genre_discovery ]]; then
-            echo 'sources=["mangaball"]' >> "$GITHUB_OUTPUT"
+            sources='["mangaball"]'
+          elif [[ "$MODE" == catalog && "$SOURCE" == all && "$REFRESH" != true ]]; then
+            args=(--pending)
+            if [[ "$SCHEDULED" == true ]]; then args+=(--include-paused); fi
+            pending=$(python src/catalog_status.py "${args[@]}")
+            sources=$(python -c 'import json,sys; print(json.dumps(sys.argv[1].split()))' "$pending")
           elif [[ "$MODE" != metadata && "$SOURCE" == all ]]; then
-            echo 'sources=["mangaball","weebcentral","mangadex","manganato"]' >> "$GITHUB_OUTPUT"
+            sources='["mangaball","weebcentral","mangadex","manganato"]'
           else
-            echo "sources=[\"$SOURCE\"]" >> "$GITHUB_OUTPUT"
+            sources="[\"$SOURCE\"]"
           fi
+          echo "sources=$sources" >> "$GITHUB_OUTPUT"
+          if [[ "$sources" == "[]" ]]; then echo 'has_work=false' >> "$GITHUB_OUTPUT"; else echo 'has_work=true' >> "$GITHUB_OUTPUT"; fi
 
   crawl:
     name: ${{ needs.plan.outputs.mode }} · ${{ matrix.source }}
     needs: plan
+    if: ${{ needs.plan.outputs.has_work == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
@@ -194,15 +211,4 @@ jobs:
             exit 0
           fi
           echo "Continuing: $pending"
-          if [[ "$SOURCE" == all ]]; then
-            # All four may run together while completed sources exit immediately.
-            # A paused source is left to the daily scheduled retry.
-            report=$(python src/catalog_status.py --source all || true)
-            if python -c 'import json,sys; sys.exit(0 if any(x["paused"] for x in json.load(sys.stdin).values()) else 1)' <<< "$report"; then
-              for source in $pending; do
-                gh workflow run mangadb_catalog.yml --ref "$BRANCH" -f mode=catalog -f source="$source" -f max_minutes="$MAX_MINUTES" -f limit=0 -f refresh=false -f auto_continue=true
-              done
-              exit 0
-            fi
-          fi
           gh workflow run mangadb_catalog.yml --ref "$BRANCH" -f mode=catalog -f source="$SOURCE" -f max_minutes="$MAX_MINUTES" -f limit=0 -f refresh=false -f auto_continue=true
