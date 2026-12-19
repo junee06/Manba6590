@@ -1,5 +1,6 @@
 import json
 import re
+import threading
 import time
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
@@ -39,8 +40,27 @@ def base36(value):
 
 
 class Api:
-    def __init__(self):
+    def __init__(self, request_interval=None):
         self.next_request = 0
+        self.request_interval = request_interval
+        self._gate = threading.Lock()
+        self._paused = threading.Event()
+
+    def wait_for_request(self):
+        """Reserve a start time shared across all threads and retry attempts."""
+        while not self._paused.is_set():
+            with self._gate:
+                now = time.monotonic()
+                wait = self.next_request - now
+                if wait <= 0:
+                    self.next_request = now + self.request_interval
+                    return
+            self._paused.wait(wait)
+        raise RuntimeError("Source requests paused following an access or rate-limit failure")
+
+    def defer_requests(self, delay):
+        with self._gate:
+            self.next_request = max(self.next_request, time.monotonic() + delay)
 
     def request(self, url, *, params=None, payload=None, accept="application/json", missing=False, referer=None):
         if params:
@@ -50,10 +70,13 @@ class Api:
             headers["Referer"] = referer
         if payload is not None:
             headers["Content-Type"] = "application/json"
-        time.sleep(max(0, self.next_request - time.monotonic()))
+        if self.request_interval is None:
+            time.sleep(max(0, self.next_request - time.monotonic()))
         try:
+            options = {} if self.request_interval is None else {"before_attempt": self.wait_for_request,
+                                                                  "on_retry": self.defer_requests}
             body, response_headers, _ = download(
-                Request(url, None if payload is None else json.dumps(payload).encode(), headers))
+                Request(url, None if payload is None else json.dumps(payload).encode(), headers), **options)
             if accept == "text/html":
                 return body.decode(response_headers.get_content_charset() or "utf-8")
             try:
@@ -61,6 +84,8 @@ class Api:
             except (ValueError, UnicodeError) as error:
                 raise RuntimeError(f"Unexpected non-JSON response from {url}") from error
         except HTTPError as error:
+            if self.request_interval is not None and error.code in {403, 429}:
+                self._paused.set()
             if missing and error.code == 404:
                 return None
             if error.code == 429:
@@ -68,7 +93,8 @@ class Api:
                 raise RuntimeError(f"Provider rate limited {url}. Retry-After: {retry}") from error
             raise
         finally:
-            self.next_request = time.monotonic() + 2
+            if self.request_interval is None:
+                self.next_request = time.monotonic() + 2
 
     def search(self, provider, title):
         if provider == "mangabaka":

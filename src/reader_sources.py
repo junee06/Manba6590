@@ -3,8 +3,10 @@ import argparse
 import json
 import re
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError
@@ -589,7 +591,67 @@ def catalog_weeb(api, data, deadline, limit, refresh=False):
         print(f"WeebCentral search offset {offset}: {len(rows)} rows, {len(state['titles'])} unique IDs", flush=True)
 
 
-def catalog_details(api, source, data, deadline, limit, wanted, refresh=False):
+class WorkBudget:
+    def __init__(self, deadline, limit):
+        self.deadline = deadline
+        self.limit = limit
+        self.count = 0
+        self.stopped = False
+        self.lock = threading.Lock()
+
+    def available(self):
+        with self.lock:
+            return not self.stopped and time.monotonic() < self.deadline and (not self.limit or self.count < self.limit)
+
+    def reserve(self):
+        with self.lock:
+            if self.stopped or time.monotonic() >= self.deadline or (self.limit and self.count >= self.limit):
+                return False
+            self.count += 1
+            return True
+
+    def stop(self):
+        with self.lock:
+            self.stopped = True
+
+
+def process_titles(items, process, budget, workers):
+    """Keep only a bounded number of independent title operations in flight."""
+    if workers == 1:
+        for item in items:
+            if not budget.available():
+                break
+            process(item)
+        return
+    items = iter(items)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = set()
+
+        def submit_next():
+            if budget.available():
+                try:
+                    item = next(items)
+                except StopIteration:
+                    return
+                pending.add(pool.submit(process, item))
+
+        for _ in range(workers):
+            submit_next()
+        try:
+            while pending:
+                completed, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    future.result()
+                for _ in completed:
+                    submit_next()
+        except BaseException:
+            budget.stop()
+            for future in pending:
+                future.cancel()
+            raise
+
+
+def catalog_details(api, source, data, deadline, limit, wanted, refresh=False, workers=1):
     catalog_path = data / source / "catalog.json"
     state = read_json(catalog_path, {"titles": {}})
     if not state.get("complete"):
@@ -602,16 +664,16 @@ def catalog_details(api, source, data, deadline, limit, wanted, refresh=False):
         state["detail_generation"] = state.get("detail_generation", 0) + 1
         write_json(catalog_path, state)
     generation = state.get("detail_generation", 0)
-    count = 0
-    for identifier, url in state["titles"].items():
-        if wanted and identifier != wanted:
-            continue
-        if time.monotonic() >= deadline or (limit and count >= limit):
-            return
+    budget = WorkBudget(deadline, limit)
+
+    def collect(item):
+        identifier, url = item
         path = title_file(data, source, identifier)
         existing = read_json(path, {})
         if (existing.get("title") or existing.get("availability") in {"unavailable", "unresolved"}) and existing.get("detailGeneration", 0) == generation and existing.get("availability") != "retry":
-            continue
+            return
+        if not budget.reserve():
+            return
         try:
             if source == "mangadex":
                 response = api.request(f"{MD}/manga/{identifier}", params=[("includes[]", item) for item in
@@ -638,8 +700,10 @@ def catalog_details(api, source, data, deadline, limit, wanted, refresh=False):
             write_json(path, {**existing, "id": identifier, "url": url, "availability": "unresolved" if attempts >= 3 else "retry",
                               "detailError": str(error), "detailAttempts": attempts, "detailGeneration": generation})
             print(f"{source} title {identifier} deferred: {error}", flush=True)
-        count += 1
         print(f"{source} title details {identifier}", flush=True)
+
+    items = ((identifier, url) for identifier, url in state["titles"].items() if not wanted or identifier == wanted)
+    process_titles(items, collect, budget, workers)
 
 
 def chapter_row(identifier, url, details, number=None, name=None, date=None, language=None):
@@ -699,22 +763,19 @@ def chapter_page(api, source, record, cursor):
     return record.get("chapters", []), None, "partial_public_links"
 
 
-def catalog_chapters(api, source, data, deadline, limit, wanted):
-    count = 0
-    for path in sorted((data / source / "titles").glob("*/*.json")):
-        if time.monotonic() >= deadline or (limit and count >= limit):
-            return
-        if wanted and path.stem != wanted:
-            continue
+def catalog_chapters(api, source, data, deadline, limit, wanted, workers=1):
+    budget = WorkBudget(deadline, limit)
+
+    def collect(path):
         record = read_json(path, {})
         if record.get("availability") == "unavailable":
-            continue
+            return
         state = record.get("chapterScan") or {"cursor": {}, "complete": False}
         if state["complete"]:
-            continue
+            return
         chapters = {row["id"]: row for row in record.get("chapters", [])}
         while not state["complete"]:
-            if time.monotonic() >= deadline or (limit and count >= limit):
+            if not budget.reserve():
                 return
             try:
                 rows, cursor, coverage = chapter_page(api, source, record, state["cursor"])
@@ -724,7 +785,6 @@ def catalog_chapters(api, source, data, deadline, limit, wanted):
                 state["complete"] = True
                 record.update(chapterScan=state, chapterCoverage="unavailable")
                 write_json(path, record)
-                count += 1
                 break
             except (KeyError, TypeError, ValueError) as error:
                 attempts = state.get("attempts", 0) + 1
@@ -735,15 +795,16 @@ def catalog_chapters(api, source, data, deadline, limit, wanted):
                     record["chapterCoverage"] = "unresolved"
                 write_json(path, record)
                 print(f"{source} chapters {record['id']} deferred: {error}", flush=True)
-                count += 1
                 break
             chapters.update((row["id"], row) for row in rows)
             state.update(cursor=cursor, complete=cursor is None, attempts=0)
             record.update(chapters=list(chapters.values()), chapterScan=state, chapterCoverage=coverage,
                           chapterError=None)
             write_json(path, record)
-            count += 1
             print(f"{source} chapters {record['id']}: {len(chapters)} releases, {coverage}", flush=True)
+
+    paths = (path for path in sorted((data / source / "titles").glob("*/*.json")) if not wanted or path.stem == wanted)
+    process_titles(paths, collect, budget, workers)
 
 
 def page_manifest(api, source, chapter, *, resolve_dex=False):
@@ -794,25 +855,21 @@ def page_manifest(api, source, chapter, *, resolve_dex=False):
     return {"status": "public_link_only", "pages": []}
 
 
-def catalog_readers(api, source, data, deadline, limit, wanted, chapter_id):
-    count = 0
+def catalog_readers(api, source, data, deadline, limit, wanted, chapter_id, workers=1):
+    budget = WorkBudget(deadline, limit)
     if source == "mangadex" and chapter_id:
         if not UUID.fullmatch(chapter_id):
             raise ValueError("Use a MangaDex chapter UUID")
         print(json.dumps(page_manifest(api, source, {"id": chapter_id}, resolve_dex=True)))
         return
-    for path in sorted((data / source / "titles").glob("*/*.json")):
-        if time.monotonic() >= deadline or (limit and count >= limit):
-            return
-        if wanted and path.stem != wanted:
-            continue
+    def collect(path):
         record = read_json(path, {})
         chapters = record.get("chapters", [])
         if not chapters:
-            continue
+            return
         saved_scan = record.get("readerScan", {})
         if not chapter_id and saved_scan.get("complete") and saved_scan.get("chapter_count") == len(chapters):
-            continue
+            return
         stats = {"chapter_count": len(chapters), "checked": 0, "available": 0, "on_demand": 0,
                  "external": 0, "unavailable": 0, "unresolved": 0, "page_urls": 0, "complete": False}
 
@@ -842,7 +899,7 @@ def catalog_readers(api, source, data, deadline, limit, wanted, chapter_id):
             if existing.get("status") and existing.get("status") != "retry" and not chapter_id:
                 tally(existing)
                 continue
-            if time.monotonic() >= deadline or (limit and count >= limit):
+            if not budget.reserve():
                 save_scan()
                 return
             try:
@@ -860,13 +917,15 @@ def catalog_readers(api, source, data, deadline, limit, wanted, chapter_id):
                 raise
             write_json(target, {"source": source, "chapterId": identifier, "titleId": record["id"],
                                 "url": chapter.get("url"), **manifest})
-            count += 1
             tally(manifest)
             print(f"{source} reader {identifier}: {manifest['status']}, {len(manifest['pages'])} pages", flush=True)
             if chapter_id:
+                budget.stop()
                 return
         save_scan()
-    if chapter_id and not count:
+    paths = (path for path in sorted((data / source / "titles").glob("*/*.json")) if not wanted or path.stem == wanted)
+    process_titles(paths, collect, budget, 1 if chapter_id else workers)
+    if chapter_id and not budget.count:
         raise RuntimeError("Chapter was not found in saved title records")
 
 
@@ -918,12 +977,16 @@ def main():
     parser.add_argument("--title-id")
     parser.add_argument("--chapter-id")
     parser.add_argument("--refresh", action="store_true", help="Restart catalog discovery or revisit title details.")
+    parser.add_argument("--workers", type=int, default=3, help="Parallel independent titles (1?4).")
+    parser.add_argument("--request-interval", type=float, default=0.75, help="Shared minimum seconds between request starts.")
     args = parser.parse_args()
     if args.limit < 0 or args.max_minutes <= 0:
         parser.error("Limit and time budget must be nonnegative and positive respectively.")
     if args.chapter_id and args.stage != "pages":
         parser.error("--chapter-id requires --stage pages.")
-    api = Api()
+    if not 1 <= args.workers <= 4 or not 0.5 <= args.request_interval <= 10:
+        parser.error("Workers must be 1?4 and request interval must be 0.5?10 seconds.")
+    api = Api(request_interval=args.request_interval if args.stage in {"details", "chapters", "pages"} else None)
     deadline = time.monotonic() + args.max_minutes * 60
     try:
         if args.stage == "probe":
@@ -940,11 +1003,11 @@ def main():
             else:
                 catalog_sitemap(api, args.source, args.data, deadline, args.limit, args.refresh)
         elif args.stage == "details":
-            catalog_details(api, args.source, args.data, deadline, args.limit, args.title_id, args.refresh)
+            catalog_details(api, args.source, args.data, deadline, args.limit, args.title_id, args.refresh, workers=args.workers)
         elif args.stage == "chapters":
-            catalog_chapters(api, args.source, args.data, deadline, args.limit, args.title_id)
+            catalog_chapters(api, args.source, args.data, deadline, args.limit, args.title_id, workers=args.workers)
         else:
-            catalog_readers(api, args.source, args.data, deadline, args.limit, args.title_id, args.chapter_id)
+            catalog_readers(api, args.source, args.data, deadline, args.limit, args.title_id, args.chapter_id, workers=args.workers)
     except (OSError, ValueError, KeyError, RuntimeError, ET.ParseError) as error:
         print(f"Stopped: {error}", file=sys.stderr)
         return 1

@@ -93,3 +93,7 @@ For reviewed exceptions, put IDs in `mapping-overrides.json` and run metadata mo
 - `data/metadata/malsync/` caches candidate source URLs, including ambiguous variants.
 
 Batch mappings include AniList IDs and links when available from the catalog or MangaBaka. For a direct lookup, `python src/enrich.py --anilist-id 118586` prints one record without storing it. AniList prohibits bulk collection through its API. The data keeps provider attribution and MangaDex chapter records retain scanlation-group relationships. MangaBaka and MangaDex have non-commercial-use terms. [AniList terms](https://docs.anilist.co/guide/terms-of-use) · [MangaBaka developer docs](https://mangabaka.org/developers) · [MangaUpdates acceptable use](https://mangaupdates.apidocumentation.com/) · [MangaDex acceptable use](https://gitlab.com/mangadex-pub/mangadex-api-docs/-/blob/main/index.md)
+
+## Throughput
+
+Details, chapters and page manifests use three independent title workers per source by default. All workers for a source share a 0.75-second minimum interval between request starts, including retries. Temporary failures apply a shared retry delay. Catalog discovery and external metadata matching retain their existing pacing. Set the Actions inputs `workers` (1?4) and `request_interval` (0.5?10 seconds) to tune the speed. These settings carry forward to automatic continuation runs. The equivalent local options are `--workers` and `--request-interval`. Existing saved records and checkpoints are reused.

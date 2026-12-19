@@ -53,6 +53,15 @@ on:
         type: boolean
         default: true
 
+      workers:
+        description: Parallel title workers per reading source
+        type: choice
+        options: ['1', '2', '3', '4']
+        default: '3'
+      request_interval:
+        description: Minimum seconds between requests per source (0.5?10)
+        default: '0.75'
+
 permissions:
   contents: write
   actions: write
@@ -128,6 +137,8 @@ jobs:
           MODE: ${{ needs.plan.outputs.mode }}
           SOURCE: ${{ matrix.source }}
           MAX_MINUTES: ${{ inputs.max_minutes || '270' }}
+          WORKERS: ${{ inputs.workers || '3' }}
+          REQUEST_INTERVAL: ${{ inputs.request_interval || '0.75' }}
           LIMIT: ${{ inputs.limit || '0' }}
           REFRESH: ${{ inputs.refresh }}
           WEEB_LATEST_OFFSET: ${{ inputs.weeb_latest_offset }}
@@ -157,7 +168,7 @@ jobs:
               if [[ -f mapping-overrides.json ]]; then args+=(--overrides mapping-overrides.json); fi
               python src/enrich.py --source "$SOURCE" "${args[@]}"
             else
-              python src/reader_sources.py --source "$SOURCE" --stage "$MODE" "${args[@]}"
+              python src/reader_sources.py --source "$SOURCE" --stage "$MODE" --workers "$WORKERS" --request-interval "$REQUEST_INTERVAL" "${args[@]}"
             fi
           }
 
@@ -225,6 +236,8 @@ jobs:
           SOURCE: ${{ inputs.source || 'all' }}
           REQUESTED_MODE: ${{ inputs.mode || 'pipeline' }}
           MAX_MINUTES: ${{ inputs.max_minutes || '270' }}
+          WORKERS: ${{ inputs.workers || '3' }}
+          REQUEST_INTERVAL: ${{ inputs.request_interval || '0.75' }}
           BRANCH: ${{ github.ref_name }}
         run: |
           failed_sync=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" --jq '[.jobs[].steps[]? | select(.name=="Commit and push progress" and .conclusion=="failure")] | length')
@@ -237,4 +250,4 @@ jobs:
           bash scripts/sync_progress.sh all status "$BRANCH"
           work=$(python -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["has_work"]).lower())' "$RUNNER_TEMP/mangadb-next.json")
           if [[ "$work" != true ]]; then exit 0; fi
-          gh workflow run mangadb_catalog.yml --ref "$BRANCH" -f mode="$REQUESTED_MODE" -f source="$SOURCE" -f max_minutes="$MAX_MINUTES" -f limit=0 -f refresh=false -f auto_continue=true -f retry_paused=false
+          gh workflow run mangadb_catalog.yml --ref "$BRANCH" -f mode="$REQUESTED_MODE" -f source="$SOURCE" -f max_minutes="$MAX_MINUTES" -f limit=0 -f refresh=false -f auto_continue=true -f retry_paused=false -f workers="$WORKERS" -f request_interval="$REQUEST_INTERVAL"

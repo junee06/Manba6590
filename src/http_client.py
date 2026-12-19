@@ -26,9 +26,11 @@ def retry_delay(error, attempt):
     return 5 * 2 ** attempt
 
 
-def download(request, timeout=25, attempts=3):
+def download(request, timeout=25, attempts=3, before_attempt=None, on_retry=None):
     """Return bytes, headers and URL, retrying only transient read failures."""
     for attempt in range(attempts):
+        if before_attempt:
+            before_attempt()
         try:
             with urlopen(request, timeout=timeout) as response:
                 if response.headers.get("Cf-Mitigated") == "challenge":
@@ -49,4 +51,6 @@ def download(request, timeout=25, attempts=3):
             delay = retry_delay(error, attempt)
             reason = type(error).__name__
         print(f"Retrying {request.full_url} after {reason} in {delay:.0f}s", flush=True)
+        if on_retry:
+            on_retry(delay)
         time.sleep(delay)

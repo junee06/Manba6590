@@ -2,6 +2,8 @@ import io
 import sys
 import tempfile
 import unittest
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -11,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from catalog_status import catalog_status
 from http_client import download
+from providers import Api
 from scrape import write_json
 
 
@@ -41,6 +44,21 @@ class RecoveryTests(unittest.TestCase):
                             download(self.request)
                 self.assertEqual(opener.call_count, 1)
                 wait.assert_not_called()
+
+    def test_parallel_requests_share_a_start_interval(self):
+        api = Api(request_interval=0.025)
+        starts = []
+
+        def fake_download(request, before_attempt, on_retry):
+            before_attempt()
+            starts.append(time.monotonic())
+            return b"{}", {}, request.full_url
+
+        with patch("providers.download", side_effect=fake_download):
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                list(pool.map(api.request, [self.request.full_url] * 4))
+        starts.sort()
+        self.assertTrue(all(b - a >= 0.020 for a, b in zip(starts, starts[1:])))
 
     def test_failed_catalog_is_paused_without_being_marked_complete(self):
         with tempfile.TemporaryDirectory() as folder:

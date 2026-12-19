@@ -1,6 +1,8 @@
 import sys
 import tempfile
 import unittest
+import time
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -8,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from dot_hub import decode_route
 from enrich import MATCH_VERSION, mapping_path
 from pipeline_status import RECONCILE, SOURCES, STAGES, select_plan, source_progress
-from reader_sources import catalog_readers, reader_file, title_file
+from reader_sources import catalog_details, catalog_readers, reader_file, title_file
 from scrape import read_json, write_json
 
 
@@ -67,6 +69,23 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(state["pages"]["complete"])
             self.assertEqual(state["pages"]["page_urls"], 1)
             self.assertEqual(read_json(path, {})["readerScan"]["checked"], 1)
+
+    def test_parallel_details_respect_limit_and_resume(self):
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            source = "mangadot"
+            titles = {str(i): f"https://example.com/{i}" for i in range(6)}
+            write_json(data / source / "catalog.json", {"titles": titles, "complete": True})
+            with patch("reader_sources.dot_hub.dot_detail", side_effect=lambda api, identifier: identifier) as fetch:
+                with patch("reader_sources.dot_record", side_effect=lambda identifier: {"id": identifier, "title": identifier}):
+                    catalog_details(None, source, data, time.monotonic() + 10, 3, None, workers=3)
+                    self.assertEqual(fetch.call_count, 3)
+                    first = {path.stem for path in (data / source / "titles").glob("*/*.json")}
+                    self.assertEqual(len(first), 3)
+                    fetch.reset_mock()
+                    catalog_details(None, source, data, time.monotonic() + 10, 0, None, workers=3)
+                    self.assertEqual({call.args[1] for call in fetch.call_args_list}, set(titles) - first)
+                    self.assertEqual(len(list((data / source / "titles").glob("*/*.json"))), 6)
 
     def test_completed_pipeline_has_no_next_work(self):
         statuses = {source: states(source, set()) for source in SOURCES}
