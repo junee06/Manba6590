@@ -54,7 +54,7 @@ def catalog_page(api, source, cursor):
         mode = cursor.get("mode", "ALPHABET")
         if mode not in {"ALPHABET", "POPULAR", "LATEST", "NEW"}:
             raise ValueError("Invalid MangaHub catalog sort")
-        query = ('{search(x:m01,q:"",alt:true,mod:' + mode + ',genre:"all",hideNSFW:false,hideYaoi:false,'
+        query = ('{search(x:m01,q:"",alt:true,mod:' + mode + ',genre:"all",hideNSFW:false,hideYaoi:false,hideLicensed:false,'
                  f'count:true,offset:{offset},limit:50)'
                  '{rows{id,title,slug,author,genres,status,image,latestChapter,isLicensed,createdDate}count}}')
         result = graphql(api, query, "search")
@@ -80,6 +80,13 @@ def hub_lookup_ids(api, identifiers):
     if not isinstance(rows, list) or any(native_id(row["id"]) not in identifiers for row in rows):
         raise ValueError("MangaHub returned unexpected IDs from bulk lookup")
     return rows
+
+
+def hub_licensed_ids(api):
+    rows = graphql(api, "{licensedManga{id}}", "licensedManga")
+    if not isinstance(rows, list):
+        raise ValueError("Invalid MangaHub licensed-ID list")
+    return {native_id(row["id"]) for row in rows}
 
 
 def decode_route(text, route):

@@ -265,7 +265,9 @@ def reconcile_catalog(api, source, data, deadline, limit, refresh=False):
             latest, _, total = dot_hub.catalog_page(api, source, {"mode": "LATEST", "offset": 0})
             newest, _, _ = dot_hub.catalog_page(api, source, {"mode": "NEW", "offset": 0})
             state["recovered"] += add_records(latest + newest)
-            state["maximum_id"] = max(int(identifier) for identifier in catalog["titles"])
+            licensed = dot_hub.hub_licensed_ids(api)
+            state["licensed_unindexed"] = sorted(licensed - catalog["titles"].keys(), key=int)
+            state["maximum_id"] = max(int(identifier) for identifier in catalog["titles"].keys() | licensed)
             catalog["reported_total"] = total
             catalog["coverage_gap"] = max(0, total - len(catalog["titles"]))
             write_json(catalog_path, catalog)
@@ -294,8 +296,13 @@ def reconcile_catalog(api, source, data, deadline, limit, refresh=False):
                 rows = dot_hub.hub_lookup_ids(api, candidates)
                 checked = len(candidates)
                 cursor = {"last_id": candidates[-1]} if candidates[-1] < maximum else None
-                state["unresolved_ids"] = state.get("unresolved_ids", 0) + checked - len(rows)
+                returned = {dot_hub.native_id(row["id"]) for row in rows}
+                unresolved = [str(identifier) for identifier in candidates if str(identifier) not in returned]
+                state.setdefault("unresolved", []).extend(unresolved)
+                state["unresolved_ids"] = len(state["unresolved"])
             added = add_records(rows)
+            if source == "mangahub":
+                state["licensed_unindexed"] = [identifier for identifier in state.get("licensed_unindexed", []) if identifier not in catalog["titles"]]
             state.update(cursor=cursor, complete=cursor is None, processed=state["processed"] + checked,
                          recovered=state["recovered"] + added)
             state.pop("last_error", None)

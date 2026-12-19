@@ -16,6 +16,8 @@ class DotHubTests(unittest.TestCase):
                 if "userManga" in payload["query"]:
                     self.assert_missing = payload["query"]
                     return {"data": {"userManga": [{"id": 2, "slug": "two", "title": "Two"}]}}
+                if "licensedManga" in payload["query"]:
+                    return {"data": {"licensedManga": [{"id": 4}]}}
                 return {"data": {"search": {"rows": [{"id": 5, "slug": "five", "title": "Five"}], "count": 4}}}
 
         with tempfile.TemporaryDirectory() as directory:
@@ -31,6 +33,7 @@ class DotHubTests(unittest.TestCase):
             self.assertEqual(read_json(data / "mangahub/reconcile.json", {})["cursor"]["last_id"], 4)
             reconcile_catalog(api, "mangahub", data, float("inf"), 1)
             self.assertTrue(read_json(data / "mangahub/reconcile.json", {})["complete"])
+            self.assertEqual(read_json(data / "mangahub/reconcile.json", {})["unresolved"], ["4"])
             self.assertEqual(read_json(path, {})["coverage_gap"], 0)
             self.assertEqual(read_json(title_file(data, "mangahub", "5"), {}), current)
 

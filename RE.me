@@ -58,7 +58,7 @@ MangaDot uses its public search endpoint without an origin filter and saves each
 
 For a hosted connectivity check, select Actions mode `probe` and source `all` to test the two new sources independently. The results are saved to `data/<source>/probe.json`. MangaHub overlaps consecutive alphabetic pages and performs a popularity-order reconciliation if the first scan reports a coverage gap.
 
-For further catalog recovery, select `reconcile` with source `all`. MangaDot walks its cursor catalog in reverse chronological order, and MangaHub checks missing numeric IDs through its public bulk ID lookup in batches of 50. Both add newly returned titles to the existing index and retain progress in `data/<source>/reconcile.json`. Missing IDs that the public API does not return remain unresolved. The reported total and observed coverage gap are retained in `catalog.json`.
+For further catalog recovery, select `reconcile` with source `all`. MangaDot walks its cursor catalog in reverse chronological order, and MangaHub checks missing numeric IDs through its public bulk ID lookup in batches of 50. Both add newly returned titles to the existing index and retain progress in `data/<source>/reconcile.json`. MangaHub records the exact unresolved IDs and separately tracks IDs exposed by its licensed-title list without matching public metadata. The reported total and observed coverage gap are retained in `catalog.json`.
 
 ## Map manga metadata
 
