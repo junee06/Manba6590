@@ -89,7 +89,7 @@ def hub_licensed_ids(api):
     return {native_id(row["id"]) for row in rows}
 
 
-def decode_route(text, route):
+def decode_route(text, route, fields=()):
     """Decode React Router's indexed JSON loader response without executing scripts."""
     values = json.JSONDecoder().raw_decode(text.lstrip())[0]
     if not isinstance(values, list):
@@ -119,13 +119,23 @@ def decode_route(text, route):
         memo[index] = decoded
         return decoded
 
-    return resolve(0)[route]["data"]
+    # Resolve only the requested loader subtree. Other route fields may contain deferred or cyclic references.
+    index = 0
+    for field in (route, "data", *fields):
+        if not isinstance(index, int) or index < 0 or index >= len(values) or not isinstance(values[index], dict):
+            raise ValueError("Invalid MangaDot loader field")
+        pairs = values[index]
+        index = next((item for key, item in pairs.items()
+                      if (values[int(key[1:])] if re.fullmatch(r"_\d+", key) else key) == field), None)
+        if index is None:
+            raise KeyError(field)
+    return resolve(index)
 
 
 def dot_detail(api, identifier):
     url = f"{DOT}/manga/{native_id(identifier)}"
     text = api.request(url + ".data", params={"_routes": "pages/MangaDetailPage"}, accept="text/html")
-    result = decode_route(text, "pages/MangaDetailPage")["mangaData"]["manga"]
+    result = decode_route(text, "pages/MangaDetailPage", ("mangaData", "manga"))
     if native_id(result["id"]) != identifier:
         raise ValueError("MangaDot title ID mismatch")
     return result
@@ -158,7 +168,7 @@ def dot_reader(api, chapter):
     else:
         text = api.request(f"{DOT}/chapter/{identifier}.data", params={"source": source, "_routes": "pages/ChapterReaderPage"},
                            accept="text/html", referer=chapter["url"])
-        response = decode_route(text, "pages/ChapterReaderPage")["chapter"]
+        response = decode_route(text, "pages/ChapterReaderPage", ("chapter",))
     if native_id(response["chapter"]["id"]) != identifier:
         raise ValueError("MangaDot reader chapter ID mismatch")
     if native_id(response["chapter"]["manga_id"]) != raw["manga_id"]:

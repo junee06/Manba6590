@@ -610,7 +610,7 @@ def catalog_details(api, source, data, deadline, limit, wanted, refresh=False):
             return
         path = title_file(data, source, identifier)
         existing = read_json(path, {})
-        if (existing.get("title") or existing.get("availability") == "unavailable") and existing.get("detailGeneration", 0) == generation and existing.get("availability") != "retry":
+        if (existing.get("title") or existing.get("availability") in {"unavailable", "unresolved"}) and existing.get("detailGeneration", 0) == generation and existing.get("availability") != "retry":
             continue
         try:
             if source == "mangadex":
@@ -625,7 +625,7 @@ def catalog_details(api, source, data, deadline, limit, wanted, refresh=False):
                 row = hub_record(dot_hub.hub_detail(api, identifier, url))
             else:
                 row = manganato_record(api, url, identifier)
-            row.update(detailGeneration=generation, availability="available")
+            row.update(detailGeneration=generation, availability="available", detailAttempts=0)
             row["detailError"] = None
             save_title(data, source, row)
         except HTTPError as error:
@@ -634,8 +634,9 @@ def catalog_details(api, source, data, deadline, limit, wanted, refresh=False):
             write_json(path, {**existing, "id": identifier, "url": url, "availability": "unavailable",
                               "detailGeneration": generation})
         except (KeyError, TypeError, ValueError) as error:
-            write_json(path, {**existing, "id": identifier, "url": url, "availability": "retry",
-                              "detailError": str(error)})
+            attempts = (existing.get("detailAttempts", 0) if existing.get("detailGeneration") == generation else 0) + 1
+            write_json(path, {**existing, "id": identifier, "url": url, "availability": "unresolved" if attempts >= 3 else "retry",
+                              "detailError": str(error), "detailAttempts": attempts, "detailGeneration": generation})
             print(f"{source} title {identifier} deferred: {error}", flush=True)
         count += 1
         print(f"{source} title details {identifier}", flush=True)
@@ -701,6 +702,8 @@ def chapter_page(api, source, record, cursor):
 def catalog_chapters(api, source, data, deadline, limit, wanted):
     count = 0
     for path in sorted((data / source / "titles").glob("*/*.json")):
+        if time.monotonic() >= deadline or (limit and count >= limit):
+            return
         if wanted and path.stem != wanted:
             continue
         record = read_json(path, {})
@@ -724,14 +727,18 @@ def catalog_chapters(api, source, data, deadline, limit, wanted):
                 count += 1
                 break
             except (KeyError, TypeError, ValueError) as error:
+                attempts = state.get("attempts", 0) + 1
+                state.update(attempts=attempts, complete=attempts >= 3)
                 record["chapterError"] = str(error)
                 record["chapterScan"] = state
+                if state["complete"]:
+                    record["chapterCoverage"] = "unresolved"
                 write_json(path, record)
                 print(f"{source} chapters {record['id']} deferred: {error}", flush=True)
                 count += 1
                 break
             chapters.update((row["id"], row) for row in rows)
-            state.update(cursor=cursor, complete=cursor is None)
+            state.update(cursor=cursor, complete=cursor is None, attempts=0)
             record.update(chapters=list(chapters.values()), chapterScan=state, chapterCoverage=coverage,
                           chapterError=None)
             write_json(path, record)
@@ -795,32 +802,70 @@ def catalog_readers(api, source, data, deadline, limit, wanted, chapter_id):
         print(json.dumps(page_manifest(api, source, {"id": chapter_id}, resolve_dex=True)))
         return
     for path in sorted((data / source / "titles").glob("*/*.json")):
+        if time.monotonic() >= deadline or (limit and count >= limit):
+            return
         if wanted and path.stem != wanted:
             continue
         record = read_json(path, {})
-        for chapter in record.get("chapters", []):
+        chapters = record.get("chapters", [])
+        if not chapters:
+            continue
+        saved_scan = record.get("readerScan", {})
+        if not chapter_id and saved_scan.get("complete") and saved_scan.get("chapter_count") == len(chapters):
+            continue
+        stats = {"chapter_count": len(chapters), "checked": 0, "available": 0, "on_demand": 0,
+                 "external": 0, "unavailable": 0, "unresolved": 0, "page_urls": 0, "complete": False}
+
+        def save_scan():
+            if not chapter_id:
+                stats["complete"] = stats["checked"] == len(chapters)
+                record["readerScan"] = stats
+                write_json(path, record)
+
+        def tally(manifest):
+            status = manifest.get("status")
+            if status and status != "retry":
+                stats["checked"] += 1
+                key = {"available": "available", "temporary": "available", "on_demand": "on_demand",
+                       "external": "external", "public_link_only": "external", "unavailable": "unavailable",
+                       "unresolved": "unresolved"}.get(status)
+                if key:
+                    stats[key] += 1
+                stats["page_urls"] += len(manifest.get("pages") or [])
+
+        for chapter in chapters:
             identifier = chapter["id"]
             if chapter_id and identifier != chapter_id:
                 continue
             target = reader_file(data, source, identifier)
-            if target.exists() and not chapter_id and read_json(target, {}).get("status") != "retry":
+            existing = read_json(target, {})
+            if existing.get("status") and existing.get("status") != "retry" and not chapter_id:
+                tally(existing)
                 continue
             if time.monotonic() >= deadline or (limit and count >= limit):
+                save_scan()
                 return
             try:
                 manifest = page_manifest(api, source, chapter)
             except HTTPError as error:
                 if error.code not in {404, 410}:
+                    save_scan()
                     raise
                 manifest = {"status": "unavailable", "pages": [], "error": str(error)}
             except (KeyError, TypeError, ValueError) as error:
-                manifest = {"status": "retry", "pages": [], "error": str(error)}
+                attempts = existing.get("attempts", 0) + 1
+                manifest = {"status": "unresolved" if attempts >= 3 else "retry", "pages": [], "error": str(error), "attempts": attempts}
+            except (OSError, RuntimeError):
+                save_scan()
+                raise
             write_json(target, {"source": source, "chapterId": identifier, "titleId": record["id"],
                                 "url": chapter.get("url"), **manifest})
             count += 1
+            tally(manifest)
             print(f"{source} reader {identifier}: {manifest['status']}, {len(manifest['pages'])} pages", flush=True)
             if chapter_id:
                 return
+        save_scan()
     if chapter_id and not count:
         raise RuntimeError("Chapter was not found in saved title records")
 

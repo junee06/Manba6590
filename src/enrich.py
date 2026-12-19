@@ -431,7 +431,7 @@ def enrich(args):
     overrides = read_json(args.overrides, {}) if args.overrides else {}
     enrichment = Enrichment(api, data, overrides)
     weeb = None
-    selected = READING_SOURCES if args.source == "all" else (args.source,)
+    selected = tuple(args.selected_sources) if getattr(args, "selected_sources", None) else (READING_SOURCES if args.source == "all" else (args.source,))
     live_weeb = "weebcentral" in selected and (args.weeb_latest_offset is not None or args.weeb_start_offset is not None)
     if live_weeb:
         try:
@@ -462,21 +462,25 @@ def enrich(args):
                 failure = data / "metadata" / "failures" / source / identifier[:2] / f"{identifier}.json"
                 refresh = args.refresh or (source == "weebcentral" and args.weeb_latest_offset is not None)
                 existing = read_json(path, {})
-                if not refresh and existing.get("match_version") == MATCH_VERSION and not (
-                    existing.get("reading_candidates_error") or failure.exists()
-                ):
-                    continue
+                previous_failure = read_json(failure, {})
+                if not refresh:
+                    if previous_failure.get("attempts", 0) >= 3:
+                        continue
+                    if existing.get("match_version") == MATCH_VERSION and not previous_failure and (
+                            not existing.get("reading_candidates_error") or existing.get("reading_candidates_attempts", 0) >= 3):
+                        continue
                 try:
                     title = weeb_title(weeb, data, item, refresh) if source == "weebcentral" and weeb else item
                     mapping = enrichment.map(title)
+                    if mapping.get("reading_candidates_error"):
+                        mapping["reading_candidates_attempts"] = existing.get("reading_candidates_attempts", 0) + 1
                     write_json(path, mapping)
                     failure.unlink(missing_ok=True)
                     statuses = ", ".join(f"{name}={value['status']}" for name, value in mapping["providers"].items())
                     print(f"{source}:{identifier} {statuses}", flush=True)
                 except (ValueError, KeyError, TypeError) as error:
-                    previous = read_json(failure, {})
                     write_json(failure, {"source": source, "id": identifier, "error": str(error),
-                                         "attempts": previous.get("attempts", 0) + 1})
+                                         "attempts": (0 if refresh else previous_failure.get("attempts", 0)) + 1})
                     print(f"Metadata record {source}:{identifier} deferred: {error}", flush=True)
                 completed += 1
     finally:
@@ -489,6 +493,8 @@ def main():
     parser = argparse.ArgumentParser(description="Map all reading-source catalogs to manga metadata providers.")
     parser.add_argument("--data", type=Path, default=Path("data"))
     parser.add_argument("--source", choices=("all", *READING_SOURCES), default="all")
+    parser.add_argument("--selected-sources", nargs="+", choices=READING_SOURCES,
+                        help="Limit an all-source metadata worker to the currently eligible sources.")
     discovery = parser.add_mutually_exclusive_group()
     discovery.add_argument("--weeb-start-offset", type=int, help="Discover titles from this WeebCentral search offset.")
     discovery.add_argument("--weeb-latest-offset", type=int, help="Refresh titles from one latest-updates fragment.")
@@ -504,6 +510,8 @@ def main():
         parser.error("Use valid title IDs, a nonnegative limit, and a positive time budget.")
     if args.id and args.source == "all":
         parser.error("--id requires a single --source.")
+    if args.selected_sources and (args.source != "all" or args.id):
+        parser.error("--selected-sources requires --source all without --id.")
     if (args.weeb_start_offset is not None and args.weeb_start_offset < 0) or (args.weeb_latest_offset is not None and args.weeb_latest_offset < 0):
         parser.error("WeebCentral offsets must be nonnegative.")
     if (args.weeb_start_offset is not None or args.weeb_latest_offset is not None) and (args.id or args.source not in {"weebcentral", "all"}):

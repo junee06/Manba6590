@@ -6,8 +6,16 @@ MODE=$2
 BRANCH=$3
 
 paths=()
-if [[ "$MODE" == metadata ]]; then
+if [[ "$MODE" == status ]]; then
+  paths=(data/database-status.json)
+  for source in mangadot mangahub weebcentral mangadex manganato; do
+    paths+=("data/$source/pipeline-progress.json")
+  done
+elif [[ "$MODE" == metadata ]]; then
   paths=(data/metadata data/weebcentral)
+  for source in mangadot mangahub weebcentral mangadex manganato; do
+    paths+=("data/$source/pipeline-progress.json")
+  done
 else
   paths=("data/$SOURCE")
 fi

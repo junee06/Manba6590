@@ -9,6 +9,7 @@ on:
         description: Database building stage
         type: choice
         options:
+          - pipeline
           - catalog
           - reconcile
           - details
@@ -16,7 +17,8 @@ on:
           - chapters
           - pages
           - probe
-        default: catalog
+          - status
+        default: pipeline
       source:
         description: Active reading source
         type: choice
@@ -43,7 +45,11 @@ on:
         required: false
         type: string
       auto_continue:
-        description: Automatically resume unfinished catalog work after successful checkpoints
+        description: Automatically resume pending work and advance pipeline stages
+        type: boolean
+        default: true
+      retry_paused:
+        description: Retry sources paused by an earlier access or network failure
         type: boolean
         default: true
 
@@ -63,37 +69,40 @@ jobs:
       sources: ${{ steps.matrix.outputs.sources }}
       mode: ${{ steps.matrix.outputs.mode }}
       has_work: ${{ steps.matrix.outputs.has_work }}
+      metadata_sources: ${{ steps.matrix.outputs.metadata_sources }}
     steps:
       - uses: actions/checkout@v4
         with:
+          token: ${{ secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           ref: ${{ github.ref_name }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - id: matrix
         env:
-          MODE: ${{ inputs.mode || 'catalog' }}
+          MODE: ${{ inputs.mode || 'pipeline' }}
           SOURCE: ${{ inputs.source || 'all' }}
           REFRESH: ${{ inputs.refresh }}
           SCHEDULED: ${{ github.event_name == 'schedule' }}
+          RETRY_PAUSED: ${{ inputs.retry_paused }}
+          BRANCH: ${{ github.ref_name }}
         run: |
-          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
-          if [[ "$MODE" == probe && "$SOURCE" == all ]]; then
-            sources='["mangadot","mangahub"]'
-          elif [[ "$MODE" == reconcile && "$SOURCE" == all && "$REFRESH" == true ]]; then
-            sources='["mangadot","mangahub"]'
-          elif [[ ( "$MODE" == catalog || "$MODE" == reconcile ) && "$SOURCE" == all && "$REFRESH" != true ]]; then
-            args=(--pending --stage "$MODE")
-            if [[ "$SCHEDULED" == true ]]; then args+=(--include-paused); fi
-            pending=$(python src/catalog_status.py "${args[@]}")
-            sources=$(python -c 'import json,sys; print(json.dumps(sys.argv[1].split()))' "$pending")
-          elif [[ "$MODE" != metadata && "$SOURCE" == all ]]; then
-            sources='["mangadot","mangahub","weebcentral","mangadex","manganato"]'
-          else
-            sources="[\"$SOURCE\"]"
-          fi
-          echo "sources=$sources" >> "$GITHUB_OUTPUT"
-          if [[ "$sources" == "[]" ]]; then echo 'has_work=false' >> "$GITHUB_OUTPUT"; else echo 'has_work=true' >> "$GITHUB_OUTPUT"; fi
+          args=(--action plan --mode "$MODE" --source "$SOURCE")
+          if [[ "$SCHEDULED" == true || "$RETRY_PAUSED" == true ]]; then args+=(--include-paused); fi
+          if [[ "$REFRESH" == true ]]; then args+=(--refresh); fi
+          if [[ "$MODE" == status ]]; then args+=(--rescan); fi
+          python src/pipeline_status.py "${args[@]}" > "$RUNNER_TEMP/mangadb-plan.json"
+          python - "$RUNNER_TEMP/mangadb-plan.json" <<'PY'
+          import json, os, sys
+          plan = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(json.dumps(plan, indent=2))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for key, value in {"mode": plan["mode"], "sources": json.dumps(plan["sources"]),
+                                 "has_work": str(plan["has_work"]).lower(),
+                                 "metadata_sources": " ".join(plan["metadata_sources"])}.items():
+                  print(f"{key}={value}", file=out)
+          PY
+          bash scripts/sync_progress.sh all status "$BRANCH"
 
   crawl:
     name: ${{ needs.plan.outputs.mode }} · ${{ matrix.source }}
@@ -118,10 +127,11 @@ jobs:
         env:
           MODE: ${{ needs.plan.outputs.mode }}
           SOURCE: ${{ matrix.source }}
-          MAX_MINUTES: ${{ inputs.max_minutes || '90' }}
+          MAX_MINUTES: ${{ inputs.max_minutes || '270' }}
           LIMIT: ${{ inputs.limit || '0' }}
           REFRESH: ${{ inputs.refresh }}
           WEEB_LATEST_OFFSET: ${{ inputs.weeb_latest_offset }}
+          METADATA_SOURCES: ${{ needs.plan.outputs.metadata_sources }}
           BRANCH: ${{ github.ref_name }}
         run: |
           if [[ ! "$MAX_MINUTES" =~ ^[1-9][0-9]{0,2}$ ]] || (( MAX_MINUTES > 330 )); then
@@ -131,11 +141,18 @@ jobs:
           if [[ "$MODE" != metadata || -n "$WEEB_LATEST_OFFSET" ]]; then
             python -m pip install -r requirements.txt
           fi
+          selected=()
+          if [[ "$MODE" == metadata && "$SOURCE" == all && -n "$METADATA_SOURCES" ]]; then
+            read -r -a selected <<< "$METADATA_SOURCES"
+          fi
+          status_args=(--source "$SOURCE")
+          if (( ${#selected[@]} )); then status_args+=(--selected-sources "${selected[@]}"); fi
           run_stage() {
             local run_minutes="$1"
             local args=(--max-minutes "$run_minutes" --limit "$LIMIT")
             if [[ "$REFRESH" == true && ( "$MODE" == catalog || "$MODE" == reconcile || "$MODE" == metadata || "$MODE" == details ) ]]; then args+=(--refresh); fi
             if [[ "$MODE" == metadata ]]; then
+              if (( ${#selected[@]} )); then args+=(--selected-sources "${selected[@]}"); fi
               if [[ -n "$WEEB_LATEST_OFFSET" ]]; then args+=(--weeb-latest-offset "$WEEB_LATEST_OFFSET"); fi
               if [[ -f mapping-overrides.json ]]; then args+=(--overrides mapping-overrides.json); fi
               python src/enrich.py --source "$SOURCE" "${args[@]}"
@@ -144,20 +161,27 @@ jobs:
             fi
           }
 
-          if [[ ( "$MODE" == catalog || "$MODE" == reconcile ) && "$LIMIT" == 0 ]]; then
+          checkpoint() {
+            python src/pipeline_status.py --action checkpoint --stage "$MODE" --exit-code "$1" "${status_args[@]}"
+          }
+          if [[ "$MODE" != probe && "$LIMIT" == 0 && ! ( "$MODE" == metadata && "$REFRESH" == true ) ]]; then
             end_time=$((SECONDS + MAX_MINUTES * 60))
             while (( SECONDS < end_time )); do
               remaining=$(((end_time - SECONDS + 59) / 60))
               chunk=$((remaining < 30 ? remaining : 30))
               result=0
               run_stage "$chunk" || result=$?
+              checkpoint "$result"
               bash scripts/sync_progress.sh "$SOURCE" "$MODE" "$BRANCH"
               if [[ "$result" != 0 ]]; then exit "$result"; fi
-              if python src/catalog_status.py --source "$SOURCE" --stage "$MODE"; then break; fi
+              if python src/pipeline_status.py --action check --stage "$MODE" "${status_args[@]}"; then break; fi
               REFRESH=false
             done
           else
-            run_stage "$MAX_MINUTES"
+            result=0
+            run_stage "$MAX_MINUTES" || result=$?
+            if [[ "$MODE" != probe ]]; then checkpoint "$result"; fi
+            exit "$result"
           fi
       - name: Commit and push progress
         id: sync
@@ -183,29 +207,34 @@ jobs:
           path: ${{ runner.temp }}/mangadb-recovery.patch
           retention-days: 7
 
-  continue_catalog:
+  continue_pipeline:
     needs: [plan, crawl]
-    if: ${{ (needs.plan.outputs.mode == 'catalog' || needs.plan.outputs.mode == 'reconcile') && needs.crawl.result == 'success' && !cancelled() && (github.event_name == 'schedule' || inputs.auto_continue) && (inputs.limit || '0') == '0' }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.has_work == 'true' && needs.plan.outputs.mode != 'probe' && (github.event_name == 'schedule' || inputs.auto_continue) && (inputs.limit || '0') == '0' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          token: ${{ secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           ref: ${{ github.ref_name }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Check saved catalogs and dispatch unfinished sources
+      - name: Check saved database and dispatch the next stage
         env:
           GH_TOKEN: ${{ secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           SOURCE: ${{ inputs.source || 'all' }}
-          MODE: ${{ needs.plan.outputs.mode }}
-          MAX_MINUTES: ${{ inputs.max_minutes || '90' }}
+          REQUESTED_MODE: ${{ inputs.mode || 'pipeline' }}
+          MAX_MINUTES: ${{ inputs.max_minutes || '270' }}
           BRANCH: ${{ github.ref_name }}
         run: |
-          pending=$(python src/catalog_status.py --source "$SOURCE" --stage "$MODE" --pending)
-          if [[ -z "$pending" ]]; then
-            python src/catalog_status.py --source "$SOURCE" --stage "$MODE"
+          failed_sync=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" --jq '[.jobs[].steps[]? | select(.name=="Commit and push progress" and .conclusion=="failure")] | length')
+          if [[ "$failed_sync" != 0 ]]; then
+            echo 'Automatic continuation paused because checkpoint synchronization failed; inspect recovery artifact.'
             exit 0
           fi
-          echo "Continuing: $pending"
-          gh workflow run mangadb_catalog.yml --ref "$BRANCH" -f mode="$MODE" -f source="$SOURCE" -f max_minutes="$MAX_MINUTES" -f limit=0 -f refresh=false -f auto_continue=true
+          python src/pipeline_status.py --action plan --mode "$REQUESTED_MODE" --source "$SOURCE" > "$RUNNER_TEMP/mangadb-next.json"
+          python -m json.tool "$RUNNER_TEMP/mangadb-next.json"
+          bash scripts/sync_progress.sh all status "$BRANCH"
+          work=$(python -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["has_work"]).lower())' "$RUNNER_TEMP/mangadb-next.json")
+          if [[ "$work" != true ]]; then exit 0; fi
+          gh workflow run mangadb_catalog.yml --ref "$BRANCH" -f mode="$REQUESTED_MODE" -f source="$SOURCE" -f max_minutes="$MAX_MINUTES" -f limit=0 -f refresh=false -f auto_continue=true -f retry_paused=false
