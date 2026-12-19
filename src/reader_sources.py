@@ -66,6 +66,8 @@ def title_path(source, url):
     if parsed.scheme != "https" or parsed.hostname != base_host:
         return None
     match = re.fullmatch(re.escape(TITLE_ROUTES[source]) + r"([^/]+)/?", parsed.path)
+    if match and source == "manganato" and match[1] == "home-sections":
+        return None
     return match[1] if match else None
 
 
@@ -216,6 +218,99 @@ def catalog_dot_hub(api, source, data, deadline, limit, refresh):
         print(f"{source} catalog: {len(state['titles'])} unique title IDs; next {next_cursor}", flush=True)
 
 
+def reconcile_catalog(api, source, data, deadline, limit, refresh=False):
+    if source not in dot_hub.SOURCES:
+        raise ValueError("Catalog reconciliation supports MangaDot and MangaHub")
+    catalog_path = data / source / "catalog.json"
+    catalog = read_json(catalog_path, {})
+    if not catalog.get("complete"):
+        raise RuntimeError(f"Finish the {source} catalog scan before reconciliation")
+    path = data / source / "reconcile.json"
+    state = read_json(path, {})
+    if refresh:
+        state = {}
+    if state.get("complete"):
+        return
+    if not state:
+        state = {"complete": False, "processed": 0, "recovered": 0,
+                 "initial_count": len(catalog["titles"]), "cursor": {"order": "asc", "page": 1} if source == "mangadot" else {"last_id": 0}}
+        write_json(path, state)
+
+    def add_records(rows):
+        recovered = 0
+        rejected = []
+        for raw in rows:
+            try:
+                row = dot_record(raw) if source == "mangadot" else hub_record(raw)
+            except (ValueError, KeyError, TypeError, AttributeError) as error:
+                rejected.append({"row": raw, "error": str(error)})
+                continue
+            identifier = row["id"]
+            if identifier in catalog["titles"]:
+                continue
+            row["detailGeneration"] = -1
+            if row.get("title"):
+                save_title(data, source, row)
+            else:
+                write_json(title_file(data, source, identifier), {**row, "availability": "retry"})
+            catalog["titles"][identifier] = row["url"]
+            recovered += 1
+        if rejected:
+            write_json(data / source / "reconcile-rejected" / f"{state['processed']}.json", rejected)
+            print(f"{source} reconciliation: retained {len(rejected)} invalid rows for review", flush=True)
+        return recovered
+
+    try:
+        if source == "mangahub" and "maximum_id" not in state:
+            latest, _, total = dot_hub.catalog_page(api, source, {"mode": "LATEST", "offset": 0})
+            newest, _, _ = dot_hub.catalog_page(api, source, {"mode": "NEW", "offset": 0})
+            state["recovered"] += add_records(latest + newest)
+            state["maximum_id"] = max(int(identifier) for identifier in catalog["titles"])
+            catalog["reported_total"] = total
+            catalog["coverage_gap"] = max(0, total - len(catalog["titles"]))
+            write_json(catalog_path, catalog)
+            write_json(path, state)
+        count = 0
+        while time.monotonic() < deadline and (not limit or count < limit) and not state["complete"]:
+            if source == "mangadot":
+                rows, cursor, total = dot_hub.catalog_page(api, source, state["cursor"])
+                catalog["reported_total"] = total
+                checked = len(rows)
+            else:
+                start = state["cursor"]["last_id"] + 1
+                maximum = state["maximum_id"]
+                candidates = []
+                for identifier in range(start, maximum + 1):
+                    if str(identifier) not in catalog["titles"]:
+                        candidates.append(identifier)
+                        if len(candidates) == 50:
+                            break
+                if not candidates:
+                    state["complete"] = True
+                    state["cursor"] = None
+                    state.pop("last_error", None)
+                    write_json(path, state)
+                    break
+                rows = dot_hub.hub_lookup_ids(api, candidates)
+                checked = len(candidates)
+                cursor = {"last_id": candidates[-1]} if candidates[-1] < maximum else None
+                state["unresolved_ids"] = state.get("unresolved_ids", 0) + checked - len(rows)
+            added = add_records(rows)
+            state.update(cursor=cursor, complete=cursor is None, processed=state["processed"] + checked,
+                         recovered=state["recovered"] + added)
+            state.pop("last_error", None)
+            catalog["coverage_gap"] = max(0, (catalog.get("reported_total") or 0) - len(catalog["titles"]))
+            write_json(catalog_path, catalog)
+            write_json(path, state)
+            count += 1
+            print(f"{source} reconciliation: {state['processed']} checked, {state['recovered']} recovered, "
+                  f"{len(catalog['titles'])} indexed, reported gap {catalog['coverage_gap']}", flush=True)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+        state["last_error"] = str(error)
+        write_json(path, state)
+        raise
+
+
 def mangadex_record(row):
     a = row["attributes"]
     identifier = row["id"]
@@ -274,6 +369,8 @@ def manganato_record(api, url, slug):
     marker = soup.select_one("#chapter-list-container[data-comic-slug]")
     if not heading or not marker or marker["data-comic-slug"] != slug:
         raise RuntimeError(f"MangaNato title data unavailable at {url}")
+    if not heading.get_text(" ", strip=True):
+        raise ValueError(f"MangaNato returned an empty title at {url}")
     values = {}
     for label in soup.select("p"):
         key = label.get_text(" ", strip=True).rstrip(":").lower()
@@ -297,7 +394,7 @@ def manganato_record(api, url, slug):
 
 def save_title(data, source, row):
     if not row.get("title"):
-        raise RuntimeError("Source returned a title without its name")
+        raise ValueError("Source returned a title without its name")
     path = title_file(data, source, row["id"])
     previous = read_json(path, {})
     chapters = {ch["id"]: ch for ch in previous.get("chapters", [])}
@@ -490,6 +587,10 @@ def catalog_details(api, source, data, deadline, limit, wanted, refresh=False):
     state = read_json(catalog_path, {"titles": {}})
     if not state.get("complete"):
         raise RuntimeError(f"{source} catalog discovery is incomplete; finish the catalog stage first")
+    if source == "manganato" and "home-sections" in state["titles"]:
+        url = state["titles"].pop("home-sections")
+        state.setdefault("excluded", {})["home-sections"] = {"url": url, "reason": "Site homepage fragment with empty title"}
+        write_json(catalog_path, state)
     if refresh:
         state["detail_generation"] = state.get("detail_generation", 0) + 1
         write_json(catalog_path, state)
@@ -758,7 +859,7 @@ def probe_new_source(api, source, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", choices=SOURCES, required=True)
-    parser.add_argument("--stage", choices=("catalog", "details", "chapters", "pages", "probe"), default="catalog")
+    parser.add_argument("--stage", choices=("catalog", "reconcile", "details", "chapters", "pages", "probe"), default="catalog")
     parser.add_argument("--data", type=Path, default=Path("data"))
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--max-minutes", type=int, default=90)
@@ -775,6 +876,8 @@ def main():
     try:
         if args.stage == "probe":
             probe_new_source(api, args.source, args.data)
+        elif args.stage == "reconcile":
+            reconcile_catalog(api, args.source, args.data, deadline, args.limit, args.refresh)
         elif args.stage == "catalog":
             if args.source == "mangadex":
                 catalog_dex(api, args.data, deadline, args.limit, args.refresh)

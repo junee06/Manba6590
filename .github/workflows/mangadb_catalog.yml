@@ -10,6 +10,7 @@ on:
         type: choice
         options:
           - catalog
+          - reconcile
           - details
           - metadata
           - chapters
@@ -79,8 +80,10 @@ jobs:
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
           if [[ "$MODE" == probe && "$SOURCE" == all ]]; then
             sources='["mangadot","mangahub"]'
-          elif [[ "$MODE" == catalog && "$SOURCE" == all && "$REFRESH" != true ]]; then
-            args=(--pending)
+          elif [[ "$MODE" == reconcile && "$SOURCE" == all && "$REFRESH" == true ]]; then
+            sources='["mangadot","mangahub"]'
+          elif [[ ( "$MODE" == catalog || "$MODE" == reconcile ) && "$SOURCE" == all && "$REFRESH" != true ]]; then
+            args=(--pending --stage "$MODE")
             if [[ "$SCHEDULED" == true ]]; then args+=(--include-paused); fi
             pending=$(python src/catalog_status.py "${args[@]}")
             sources=$(python -c 'import json,sys; print(json.dumps(sys.argv[1].split()))' "$pending")
@@ -131,7 +134,7 @@ jobs:
           run_stage() {
             local run_minutes="$1"
             local args=(--max-minutes "$run_minutes" --limit "$LIMIT")
-            if [[ "$REFRESH" == true && ( "$MODE" == catalog || "$MODE" == metadata || "$MODE" == details ) ]]; then args+=(--refresh); fi
+            if [[ "$REFRESH" == true && ( "$MODE" == catalog || "$MODE" == reconcile || "$MODE" == metadata || "$MODE" == details ) ]]; then args+=(--refresh); fi
             if [[ "$MODE" == metadata ]]; then
               if [[ -n "$WEEB_LATEST_OFFSET" ]]; then args+=(--weeb-latest-offset "$WEEB_LATEST_OFFSET"); fi
               if [[ -f mapping-overrides.json ]]; then args+=(--overrides mapping-overrides.json); fi
@@ -141,7 +144,7 @@ jobs:
             fi
           }
 
-          if [[ "$MODE" == catalog && "$LIMIT" == 0 ]]; then
+          if [[ ( "$MODE" == catalog || "$MODE" == reconcile ) && "$LIMIT" == 0 ]]; then
             end_time=$((SECONDS + MAX_MINUTES * 60))
             while (( SECONDS < end_time )); do
               remaining=$(((end_time - SECONDS + 59) / 60))
@@ -150,7 +153,7 @@ jobs:
               run_stage "$chunk" || result=$?
               bash scripts/sync_progress.sh "$SOURCE" "$MODE" "$BRANCH"
               if [[ "$result" != 0 ]]; then exit "$result"; fi
-              if python src/catalog_status.py --source "$SOURCE"; then break; fi
+              if python src/catalog_status.py --source "$SOURCE" --stage "$MODE"; then break; fi
               REFRESH=false
             done
           else
@@ -182,7 +185,7 @@ jobs:
 
   continue_catalog:
     needs: [plan, crawl]
-    if: ${{ needs.plan.outputs.mode == 'catalog' && needs.crawl.result == 'success' && !cancelled() && (github.event_name == 'schedule' || inputs.auto_continue) && (inputs.limit || '0') == '0' }}
+    if: ${{ (needs.plan.outputs.mode == 'catalog' || needs.plan.outputs.mode == 'reconcile') && needs.crawl.result == 'success' && !cancelled() && (github.event_name == 'schedule' || inputs.auto_continue) && (inputs.limit || '0') == '0' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -195,13 +198,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           SOURCE: ${{ inputs.source || 'all' }}
+          MODE: ${{ needs.plan.outputs.mode }}
           MAX_MINUTES: ${{ inputs.max_minutes || '90' }}
           BRANCH: ${{ github.ref_name }}
         run: |
-          pending=$(python src/catalog_status.py --source "$SOURCE" --pending)
+          pending=$(python src/catalog_status.py --source "$SOURCE" --stage "$MODE" --pending)
           if [[ -z "$pending" ]]; then
-            python src/catalog_status.py --source "$SOURCE"
+            python src/catalog_status.py --source "$SOURCE" --stage "$MODE"
             exit 0
           fi
           echo "Continuing: $pending"
-          gh workflow run mangadb_catalog.yml --ref "$BRANCH" -f mode=catalog -f source="$SOURCE" -f max_minutes="$MAX_MINUTES" -f limit=0 -f refresh=false -f auto_continue=true
+          gh workflow run mangadb_catalog.yml --ref "$BRANCH" -f mode="$MODE" -f source="$SOURCE" -f max_minutes="$MAX_MINUTES" -f limit=0 -f refresh=false -f auto_continue=true

@@ -5,11 +5,68 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from reader_sources import catalog_dot_hub, chapter_page, dot_record, hub_record, page_manifest
-from scrape import read_json
+from reader_sources import catalog_details, catalog_dot_hub, chapter_page, dot_record, hub_record, page_manifest, reconcile_catalog, title_file
+from scrape import read_json, write_json
 
 
 class DotHubTests(unittest.TestCase):
+    def test_hub_reconcile_looks_up_only_missing_ids_and_resumes(self):
+        class Api:
+            def request(self, url, *, payload, **kwargs):
+                if "userManga" in payload["query"]:
+                    self.assert_missing = payload["query"]
+                    return {"data": {"userManga": [{"id": 2, "slug": "two", "title": "Two"}]}}
+                return {"data": {"search": {"rows": [{"id": 5, "slug": "five", "title": "Five"}], "count": 4}}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            path = data / "mangahub/catalog.json"
+            write_json(path, {"titles": {str(i): f"https://mangahub.io/manga/{i}" for i in (1, 3, 5)},
+                              "complete": True, "reported_total": 4})
+            current = {"id": "5", "title": "Already detailed", "detailGeneration": 0}
+            write_json(title_file(data, "mangahub", "5"), current)
+            api = Api()
+            reconcile_catalog(api, "mangahub", data, float("inf"), 1)
+            self.assertIn('ids:"2,4"', api.assert_missing)
+            self.assertEqual(read_json(data / "mangahub/reconcile.json", {})["cursor"]["last_id"], 4)
+            reconcile_catalog(api, "mangahub", data, float("inf"), 1)
+            self.assertTrue(read_json(data / "mangahub/reconcile.json", {})["complete"])
+            self.assertEqual(read_json(path, {})["coverage_gap"], 0)
+            self.assertEqual(read_json(title_file(data, "mangahub", "5"), {}), current)
+
+    def test_dot_reconcile_uses_reverse_cursor(self):
+        class Api:
+            def request(self, url, *, params, **kwargs):
+                self.order = params["sortOrder"]
+                return {"manga_list": [{"id": 1, "title": "Existing"}, {"id": 2, "title": "Missing"}],
+                        "pagination": {"total_results": 2, "next_cursor": None}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            path = data / "mangadot/catalog.json"
+            write_json(path, {"titles": {"1": "https://mangadot.net/manga/1"}, "complete": True, "reported_total": 2})
+            api = Api()
+            reconcile_catalog(api, "mangadot", data, float("inf"), 1)
+            self.assertEqual(api.order, "asc")
+            self.assertTrue(read_json(data / "mangadot/reconcile.json", {})["complete"])
+            self.assertEqual(set(read_json(path, {})["titles"]), {"1", "2"})
+
+    def test_manganato_placeholder_does_not_stop_title_details(self):
+        class Api:
+            def request(self, url, **kwargs):
+                identifier = url.rsplit("/", 1)[-1]
+                name = "" if identifier == "empty" else "Valid title"
+                return f'<h1>{name}</h1><div id="chapter-list-container" data-comic-slug="{identifier}"></div>'
+
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            path = data / "manganato/catalog.json"
+            write_json(path, {"titles": {i: f"https://www.manganato.gg/manga/{i}" for i in ("home-sections", "empty", "valid")}, "complete": True})
+            catalog_details(Api(), "manganato", data, float("inf"), 0, None)
+            self.assertIn("home-sections", read_json(path, {})["excluded"])
+            self.assertEqual(read_json(title_file(data, "manganato", "empty"), {})["availability"], "retry")
+            self.assertEqual(read_json(title_file(data, "manganato", "valid"), {})["title"], "Valid title")
+
     def test_dot_catalog_resume_and_provider_ids(self):
         class Api:
             def request(self, url, *, params=None, **kwargs):

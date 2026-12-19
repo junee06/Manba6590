@@ -34,7 +34,10 @@ def graphql(api, query, field):
 
 def catalog_page(api, source, cursor):
     if source == "mangadot":
-        params = {"sortBy": "latest", "sortOrder": "desc", "limit": 100}
+        order = cursor.get("order", "desc")
+        if order not in {"asc", "desc"}:
+            raise ValueError("Invalid MangaDot catalog order")
+        params = {"sortBy": "latest", "sortOrder": order, "limit": 100}
         if cursor.get("token"):
             params["cursor"] = cursor["token"]
         result = api.request(DOT + "/api/search", params=params)
@@ -45,11 +48,11 @@ def catalog_page(api, source, cursor):
         if token is not None and not isinstance(token, str):
             raise RuntimeError("Invalid MangaDot search cursor")
         total = pagination["total_results"]
-        next_cursor = {"token": token, "page": cursor.get("page", 1) + 1} if token else None
+        next_cursor = {"token": token, "page": cursor.get("page", 1) + 1, "order": order} if token else None
     else:
         offset = cursor.get("offset", 0)
         mode = cursor.get("mode", "ALPHABET")
-        if mode not in {"ALPHABET", "POPULAR"}:
+        if mode not in {"ALPHABET", "POPULAR", "LATEST", "NEW"}:
             raise ValueError("Invalid MangaHub catalog sort")
         query = ('{search(x:m01,q:"",alt:true,mod:' + mode + ',genre:"all",hideNSFW:false,hideYaoi:false,'
                  f'count:true,offset:{offset},limit:50)'
@@ -64,6 +67,19 @@ def catalog_page(api, source, cursor):
     if not rows and next_cursor is not None:
         raise RuntimeError(f"Empty {source} catalog page")
     return rows, next_cursor, total
+
+
+def hub_lookup_ids(api, identifiers):
+    """Resolve a bounded list of missing native IDs using the public GraphQL list query."""
+    identifiers = [native_id(value) for value in identifiers]
+    if not identifiers or len(identifiers) > 50:
+        raise ValueError("MangaHub ID lookups require 1–50 IDs")
+    query = ('{userManga(x:m01,ids:' + json.dumps(",".join(identifiers)) + ',limit:50,offset:0)'
+             '{id,title,slug,author,genres,status,image,latestChapter,isLicensed,createdDate}}')
+    rows = graphql(api, query, "userManga")
+    if not isinstance(rows, list) or any(native_id(row["id"]) not in identifiers for row in rows):
+        raise ValueError("MangaHub returned unexpected IDs from bulk lookup")
+    return rows
 
 
 def decode_route(text, route):
