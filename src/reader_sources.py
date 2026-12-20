@@ -373,7 +373,7 @@ def comix_record(api, url, slug):
 
 
 def manganato_record(api, url, slug):
-    soup = BeautifulSoup(page_text(api, url), "html.parser")
+    soup = BeautifulSoup(api.request(url, accept="text/html", pause_on_forbidden=False), "html.parser")
     heading = soup.select_one("h1")
     marker = soup.select_one("#chapter-list-container[data-comic-slug]")
     if not heading or not marker or marker["data-comic-slug"] != slug:
@@ -665,12 +665,27 @@ def catalog_details(api, source, data, deadline, limit, wanted, refresh=False, w
         write_json(catalog_path, state)
     generation = state.get("detail_generation", 0)
     budget = WorkBudget(deadline, limit)
+    forbidden = None
+    confirmation = None
+    if source == "manganato":
+        # A single subsequent title can confirm whether a 403 is record-specific.
+        # Keep the requests serial so the confirmation cannot race other titles.
+        workers = 1
+
+    def defer_title(path, existing, identifier, url, error):
+        attempts = (existing.get("detailAttempts", 0) if existing.get("detailGeneration") == generation else 0) + 1
+        write_json(path, {**existing, "id": identifier, "url": url, "availability": "unresolved" if attempts >= 3 else "retry",
+                          "detailError": str(error), "detailAttempts": attempts, "detailGeneration": generation})
+        print(f"{source} title {identifier} deferred: {error}", flush=True)
 
     def collect(item):
+        nonlocal forbidden, confirmation
         identifier, url = item
         path = title_file(data, source, identifier)
         existing = read_json(path, {})
         if (existing.get("title") or existing.get("availability") in {"unavailable", "unresolved"}) and existing.get("detailGeneration", 0) == generation and existing.get("availability") != "retry":
+            if source == "manganato" and existing.get("title") and existing.get("availability") not in {"unavailable", "unresolved"}:
+                confirmation = (identifier, url)
             return
         if not budget.reserve():
             return
@@ -690,20 +705,37 @@ def catalog_details(api, source, data, deadline, limit, wanted, refresh=False, w
             row.update(detailGeneration=generation, availability="available", detailAttempts=0)
             row["detailError"] = None
             save_title(data, source, row)
+            if source == "manganato":
+                confirmation = (identifier, url)
+            if forbidden is not None:
+                defer_title(*forbidden)
+                forbidden = None
         except HTTPError as error:
+            if forbidden is not None:
+                raise RuntimeError(f"MangaNato access check also failed at {url}: {error}") from error
+            if source == "manganato" and error.code == 403 and not wanted:
+                forbidden = (path, existing, identifier, url, error)
+                print(f"MangaNato HTTP 403 at {url}; checking the next pending title", flush=True)
+                return
             if error.code not in {404, 410}:
                 raise
             write_json(path, {**existing, "id": identifier, "url": url, "availability": "unavailable",
                               "detailGeneration": generation})
         except (KeyError, TypeError, ValueError) as error:
-            attempts = (existing.get("detailAttempts", 0) if existing.get("detailGeneration") == generation else 0) + 1
-            write_json(path, {**existing, "id": identifier, "url": url, "availability": "unresolved" if attempts >= 3 else "retry",
-                              "detailError": str(error), "detailAttempts": attempts, "detailGeneration": generation})
-            print(f"{source} title {identifier} deferred: {error}", flush=True)
+            if forbidden is not None:
+                raise RuntimeError(f"MangaNato access check returned invalid title data at {url}: {error}") from error
+            defer_title(path, existing, identifier, url, error)
         print(f"{source} title details {identifier}", flush=True)
 
     items = ((identifier, url) for identifier, url in state["titles"].items() if not wanted or identifier == wanted)
     process_titles(items, collect, budget, workers)
+    if forbidden is not None:
+        if confirmation is None or not budget.reserve():
+            raise forbidden[-1]
+        # When only rejected records remain, confirm access with a saved title.
+        identifier, url = confirmation
+        manganato_record(api, url, identifier)
+        defer_title(*forbidden)
 
 
 def chapter_row(identifier, url, details, number=None, name=None, date=None, language=None):

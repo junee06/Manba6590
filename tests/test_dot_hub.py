@@ -1,11 +1,15 @@
 import sys
 import tempfile
 import unittest
+from email.message import Message
 from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from reader_sources import catalog_details, catalog_dot_hub, chapter_page, dot_record, hub_record, page_manifest, reconcile_catalog, title_file
+from providers import Api
 from scrape import read_json, write_json
 
 
@@ -69,6 +73,51 @@ class DotHubTests(unittest.TestCase):
             self.assertIn("home-sections", read_json(path, {})["excluded"])
             self.assertEqual(read_json(title_file(data, "manganato", "empty"), {})["availability"], "retry")
             self.assertEqual(read_json(title_file(data, "manganato", "valid"), {})["title"], "Valid title")
+
+    def test_manganato_confirms_an_isolated_forbidden_title_before_deferring(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            identifiers = ("blocked", "next", "later")
+            urls = {identifier: f"https://www.manganato.gg/manga/{identifier}" for identifier in identifiers}
+            write_json(data / "manganato/catalog.json", {"titles": urls, "complete": True})
+
+            def fetch(request, before_attempt, on_retry):
+                before_attempt()
+                identifier = request.full_url.rsplit("/", 1)[-1]
+                if identifier == "blocked":
+                    raise HTTPError(request.full_url, 403, "Forbidden", {}, None)
+                html = f'<h1>{identifier}</h1><div id="chapter-list-container" data-comic-slug="{identifier}"></div>'
+                return html.encode(), Message(), request.full_url
+
+            with patch("providers.download", side_effect=fetch) as download:
+                catalog_details(Api(request_interval=0.001), "manganato", data, float("inf"), 0, None, workers=3)
+            blocked = read_json(title_file(data, "manganato", "blocked"), {})
+            self.assertEqual(blocked["availability"], "retry")
+            self.assertEqual(blocked["detailAttempts"], 1)
+            self.assertEqual(download.call_count, 3)
+            self.assertEqual(read_json(title_file(data, "manganato", "later"), {})["title"], "later")
+            for attempts in (2, 3):
+                with patch("providers.download", side_effect=fetch) as download:
+                    catalog_details(Api(request_interval=0.001), "manganato", data, float("inf"), 0, None)
+                blocked = read_json(title_file(data, "manganato", "blocked"), {})
+                self.assertEqual(blocked["detailAttempts"], attempts)
+                self.assertEqual(download.call_count, 2)
+            self.assertEqual(blocked["availability"], "unresolved")
+
+    def test_manganato_stops_when_access_check_is_also_forbidden_or_rate_limited(self):
+        for code in (403, 429):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                data = Path(directory)
+                urls = {identifier: f"https://www.manganato.gg/manga/{identifier}" for identifier in ("blocked", "next", "later")}
+                write_json(data / "manganato/catalog.json", {"titles": urls, "complete": True})
+                errors = [HTTPError(urls["blocked"], 403, "Forbidden", {}, None),
+                          HTTPError(urls["next"], code, "Unavailable", {}, None)]
+                with patch("providers.download", side_effect=errors) as download:
+                    with self.assertRaises(RuntimeError):
+                        catalog_details(Api(request_interval=0.001), "manganato", data, float("inf"), 0, None, workers=3)
+                self.assertEqual(download.call_count, 2)
+                self.assertFalse(title_file(data, "manganato", "blocked").exists())
+                self.assertFalse(title_file(data, "manganato", "next").exists())
 
     def test_dot_catalog_resume_and_provider_ids(self):
         class Api:
