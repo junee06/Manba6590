@@ -85,6 +85,7 @@ class Api:
                 raise RuntimeError(f"Unexpected non-JSON response from {url}") from error
         except HTTPError as error:
             if self.request_interval is not None and error.code in {403, 429}:
+                print(f"Source requests paused: HTTP {error.code} at {error.geturl()}", flush=True)
                 self._paused.set()
             if missing and error.code == 404:
                 return None

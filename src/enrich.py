@@ -7,6 +7,7 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urljoin
 
 from providers import ATTRIBUTION, Api, anilist_lookup, names, summary
@@ -478,10 +479,15 @@ def enrich(args):
                     failure.unlink(missing_ok=True)
                     statuses = ", ".join(f"{name}={value['status']}" for name, value in mapping["providers"].items())
                     print(f"{source}:{identifier} {statuses}", flush=True)
-                except (ValueError, KeyError, TypeError) as error:
-                    write_json(failure, {"source": source, "id": identifier, "error": str(error),
+                except (ValueError, KeyError, TypeError, HTTPError) as error:
+                    if isinstance(error, HTTPError) and error.code != 400:
+                        raise
+                    message = str(error)
+                    if isinstance(error, HTTPError):
+                        message = f"{message} at {error.geturl()}"
+                    write_json(failure, {"source": source, "id": identifier, "error": message,
                                          "attempts": (0 if refresh else previous_failure.get("attempts", 0)) + 1})
-                    print(f"Metadata record {source}:{identifier} deferred: {error}", flush=True)
+                    print(f"Metadata record {source}:{identifier} deferred: {message}", flush=True)
                 completed += 1
     finally:
         link_catalogs(data)

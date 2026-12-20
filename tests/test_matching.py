@@ -2,10 +2,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from enrich import MATCH_VERSION, Enrichment, external_ids, link_catalogs, mapping_path, select
+from enrich import MATCH_VERSION, Enrichment, enrich, external_ids, link_catalogs, mapping_path, select
 from scrape import read_json, write_json
 
 
@@ -13,6 +16,30 @@ class MatchTests(unittest.TestCase):
     title = {"names": ["Orange"], "type": "manga", "year": 2012, "authors": "TAKANO Ichigo"}
     record = {"id": "1", "title": "Orange", "aliases": [], "type": "manga",
               "year": 2012, "authors": ["Ichigo Takano"]}
+
+    def test_metadata_bad_request_defers_record_and_continues_other_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            for source in ("mangahub", "mangadot"):
+                write_json(data / source / "titles/1/1.json", {"id": "1", "url": "https://example.com/1", "title": "Orange"})
+            args = SimpleNamespace(data=data, source="all", selected_sources=["mangahub", "mangadot"],
+                                   id=[], overrides=None, max_minutes=1, limit=0, refresh=False)
+            url = "https://api.example.com/search"
+            mapping = {"match_version": MATCH_VERSION, "title": {"id": "1"}, "providers": {}}
+            failure = data / "metadata/failures/mangahub/1/1.json"
+            with patch.object(Enrichment, "map", side_effect=[HTTPError(url, 400, "Bad Request", {}, None), mapping]) as mapper:
+                enrich(args)
+                self.assertEqual(mapper.call_count, 2)
+            self.assertEqual(read_json(failure, {})["attempts"], 1)
+            self.assertIn(url, read_json(failure, {})["error"])
+            self.assertEqual(read_json(mapping_path(data, "mangadot", "1"), {}), mapping)
+            with patch.object(Enrichment, "map", side_effect=HTTPError(url, 403, "Forbidden", {}, None)):
+                with self.assertRaises(HTTPError):
+                    enrich(args)
+            self.assertEqual(read_json(failure, {})["attempts"], 1)
+            with patch.object(Enrichment, "map", return_value=mapping):
+                enrich(args)
+            self.assertFalse(failure.exists())
 
     def test_exact_title_without_corroboration_requires_review(self):
         for key in ("year", "type", "authors"):
