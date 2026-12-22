@@ -119,6 +119,39 @@ class DotHubTests(unittest.TestCase):
                 self.assertFalse(title_file(data, "manganato", "blocked").exists())
                 self.assertFalse(title_file(data, "manganato", "next").exists())
 
+    def test_manganato_checks_saved_title_when_consecutive_titles_are_forbidden(self):
+        for control_available in (True, False):
+            with self.subTest(control_available=control_available), tempfile.TemporaryDirectory() as directory:
+                data = Path(directory)
+                identifiers = ("saved", "blocked-one", "blocked-two", "later")
+                urls = {identifier: f"https://www.manganato.gg/manga/{identifier}" for identifier in identifiers}
+                write_json(data / "manganato/catalog.json", {"titles": urls, "complete": True})
+                saved = {"id": "saved", "title": "Saved", "availability": "available"}
+                write_json(title_file(data, "manganato", "saved"), saved)
+
+                def fetch(request, before_attempt, on_retry):
+                    before_attempt()
+                    identifier = request.full_url.rsplit("/", 1)[-1]
+                    if identifier.startswith("blocked-") or (identifier == "saved" and not control_available):
+                        raise HTTPError(request.full_url, 403, "Forbidden", {}, None)
+                    html = f'<h1>{identifier}</h1><div id="chapter-list-container" data-comic-slug="{identifier}"></div>'
+                    return html.encode(), Message(), request.full_url
+
+                with patch("providers.download", side_effect=fetch) as download:
+                    if control_available:
+                        catalog_details(Api(request_interval=0.001), "manganato", data, float("inf"), 0, None)
+                        for identifier in ("blocked-one", "blocked-two"):
+                            self.assertEqual(read_json(title_file(data, "manganato", identifier), {})["availability"], "retry")
+                        self.assertEqual(read_json(title_file(data, "manganato", "later"), {})["title"], "later")
+                        self.assertEqual(download.call_count, 5)
+                    else:
+                        with self.assertRaises(HTTPError):
+                            catalog_details(Api(request_interval=0.001), "manganato", data, float("inf"), 0, None)
+                        self.assertEqual(download.call_count, 2)
+                        self.assertFalse(title_file(data, "manganato", "blocked-one").exists())
+                        self.assertFalse(title_file(data, "manganato", "later").exists())
+                self.assertEqual(read_json(title_file(data, "manganato", "saved"), {}), saved)
+
     def test_dot_catalog_resume_and_provider_ids(self):
         class Api:
             def request(self, url, *, params=None, **kwargs):
