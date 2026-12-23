@@ -34,6 +34,25 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(opener.call_count, 3)
         self.assertEqual([call.args[0] for call in wait.call_args_list], [5, 10])
 
+    def test_gateway_errors_retry_with_bounded_backoff(self):
+        for code in (520, 521, 522, 523, 524):
+            with self.subTest(code=code):
+                def gateway_error():
+                    return HTTPError(self.request.full_url, code, "Gateway error", {}, io.BytesIO())
+
+                with patch("http_client.urlopen", side_effect=[gateway_error(), gateway_error(), Response(b"ok")]) as opener:
+                    with patch("http_client.time.sleep") as wait:
+                        body, _, _ = download(self.request)
+                self.assertEqual(body, b"ok")
+                self.assertEqual(opener.call_count, 3)
+                self.assertEqual([call.args[0] for call in wait.call_args_list], [5, 10])
+
+                with patch("http_client.urlopen", side_effect=[gateway_error() for _ in range(3)]) as opener:
+                    with patch("http_client.time.sleep"):
+                        with self.assertRaises(HTTPError):
+                            download(self.request)
+                self.assertEqual(opener.call_count, 3)
+
     def test_long_rate_limit_and_forbidden_are_not_retried(self):
         for code, headers in ((429, {"Retry-After": "120"}), (403, {})):
             with self.subTest(code=code):
