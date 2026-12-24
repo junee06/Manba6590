@@ -14,6 +14,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
+from http_client import NETWORK_ERRORS, stage_exit_code
 from providers import Api, names
 from scrape import read_json, write_json
 from weebcentral import WeebCentral, site_link
@@ -1048,9 +1049,9 @@ def main():
             catalog_chapters(api, args.source, args.data, deadline, args.limit, args.title_id, workers=args.workers)
         else:
             catalog_readers(api, args.source, args.data, deadline, args.limit, args.title_id, args.chapter_id, workers=args.workers)
-    except (OSError, ValueError, KeyError, RuntimeError, ET.ParseError) as error:
+    except (*NETWORK_ERRORS, OSError, ValueError, KeyError, RuntimeError, ET.ParseError) as error:
         print(f"Stopped: {error}", file=sys.stderr)
-        return 1
+        return stage_exit_code(error)
     return 0
 
 

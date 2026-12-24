@@ -12,7 +12,7 @@ from urllib.request import Request
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from catalog_status import catalog_status
-from http_client import download
+from http_client import TEMPORARY_FAILURE, download, stage_exit_code
 from providers import Api
 from scrape import write_json
 
@@ -24,6 +24,14 @@ class Response(io.BytesIO):
 
 class RecoveryTests(unittest.TestCase):
     request = Request("https://example.com/catalog")
+
+    def test_only_temporary_upstream_failures_are_eligible_for_stage_retry(self):
+        for code in (500, 522):
+            self.assertEqual(stage_exit_code(HTTPError(self.request.full_url, code, "Error", {}, None)), TEMPORARY_FAILURE)
+        self.assertEqual(stage_exit_code(URLError("temporary DNS error")), TEMPORARY_FAILURE)
+        for code in (400, 403, 429):
+            self.assertEqual(stage_exit_code(HTTPError(self.request.full_url, code, "Error", {}, None)), 1)
+        self.assertEqual(stage_exit_code(PermissionError("checkpoint write failed")), 1)
 
     def test_transient_http_and_network_errors_retry_same_request(self):
         error = HTTPError(self.request.full_url, 503, "Unavailable", {}, io.BytesIO())

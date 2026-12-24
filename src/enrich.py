@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urljoin
 
+from http_client import NETWORK_ERRORS, stage_exit_code
 from providers import ATTRIBUTION, Api, anilist_lookup, names, summary
 from scrape import read_json, write_json
 
@@ -530,9 +531,9 @@ def main():
             print(json.dumps(result, ensure_ascii=True))
         else:
             enrich(args)
-    except (OSError, ValueError, KeyError, RuntimeError) as error:
+    except (*NETWORK_ERRORS, OSError, ValueError, KeyError, RuntimeError) as error:
         print(f"Stopped: {error}", file=sys.stderr)
-        return 1
+        return stage_exit_code(error)
     return 0
 
 

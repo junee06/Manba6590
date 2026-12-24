@@ -31,8 +31,8 @@ on:
           - manganato
         default: all
       max_minutes:
-        description: Maximum time for each source worker (1–330 minutes)
-        default: '270'
+        description: Work budget per worker in minutes (1–230, with time reserved for checkpointing)
+        default: '225'
       limit:
         description: Maximum records or catalog pages per worker (0 for unlimited)
         default: '0'
@@ -118,7 +118,7 @@ jobs:
     needs: plan
     if: ${{ needs.plan.outputs.has_work == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -136,7 +136,7 @@ jobs:
         env:
           MODE: ${{ needs.plan.outputs.mode }}
           SOURCE: ${{ matrix.source }}
-          MAX_MINUTES: ${{ inputs.max_minutes || '270' }}
+          MAX_MINUTES: ${{ inputs.max_minutes || '225' }}
           WORKERS: ${{ inputs.workers || '3' }}
           REQUEST_INTERVAL: ${{ inputs.request_interval || '0.75' }}
           LIMIT: ${{ inputs.limit || '0' }}
@@ -149,6 +149,8 @@ jobs:
             echo 'max_minutes must be between 1 and 330' >&2
             exit 1
           fi
+          if (( MAX_MINUTES > 230 )); then MAX_MINUTES=230; fi
+          end_time=$((SECONDS + MAX_MINUTES * 60))
           if [[ "$MODE" != metadata || -n "$WEEB_LATEST_OFFSET" ]]; then
             python -m pip install -r requirements.txt
           fi
@@ -176,7 +178,7 @@ jobs:
             python src/pipeline_status.py --action checkpoint --stage "$MODE" --exit-code "$1" "${status_args[@]}"
           }
           if [[ "$MODE" != probe && "$LIMIT" == 0 && ! ( "$MODE" == metadata && "$REFRESH" == true ) ]]; then
-            end_time=$((SECONDS + MAX_MINUTES * 60))
+            temporary_retry=true
             while (( SECONDS < end_time )); do
               remaining=$(((end_time - SECONDS + 59) / 60))
               chunk=$((remaining < 30 ? remaining : 30))
@@ -184,9 +186,19 @@ jobs:
               run_stage "$chunk" || result=$?
               checkpoint "$result"
               bash scripts/sync_progress.sh "$SOURCE" "$MODE" "$BRANCH"
+              REFRESH=false
+              if [[ "$result" == 75 ]]; then
+                if [[ "$temporary_retry" == true ]] && (( end_time - SECONDS >= 120 )); then
+                  temporary_retry=false
+                  echo 'Temporary upstream failure. Retrying from the saved checkpoint in 60 seconds.'
+                  sleep 60
+                  continue
+                fi
+                echo '::warning::Temporary upstream failure persisted. Checkpoint saved and source paused until the next scheduled retry.'
+                exit 0
+              fi
               if [[ "$result" != 0 ]]; then exit "$result"; fi
               if python src/pipeline_status.py --action check --stage "$MODE" "${status_args[@]}"; then break; fi
-              REFRESH=false
             done
           else
             result=0
@@ -235,7 +247,7 @@ jobs:
           GH_TOKEN: ${{ secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           SOURCE: ${{ inputs.source || 'all' }}
           REQUESTED_MODE: ${{ inputs.mode || 'pipeline' }}
-          MAX_MINUTES: ${{ inputs.max_minutes || '270' }}
+          MAX_MINUTES: ${{ inputs.max_minutes || '225' }}
           WORKERS: ${{ inputs.workers || '3' }}
           REQUEST_INTERVAL: ${{ inputs.request_interval || '0.75' }}
           BRANCH: ${{ github.ref_name }}
@@ -246,6 +258,19 @@ jobs:
             exit 0
           fi
           python src/pipeline_status.py --action plan --mode "$REQUESTED_MODE" --source "$SOURCE" > "$RUNNER_TEMP/mangadb-next.json"
+          if [[ "$REQUESTED_MODE" != pipeline ]] && python - "$RUNNER_TEMP/mangadb-next.json" "$REQUESTED_MODE" "$SOURCE" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              plan = json.load(stream)
+          stage, source = sys.argv[2:]
+          statuses = plan["status"]
+          selected = statuses.values() if source == "all" else [statuses[source]]
+          sys.exit(not all(status.get(stage, {}).get("complete") for status in selected))
+          PY
+          then
+            REQUESTED_MODE=pipeline
+            python src/pipeline_status.py --action plan --mode pipeline --source "$SOURCE" > "$RUNNER_TEMP/mangadb-next.json"
+          fi
           python -m json.tool "$RUNNER_TEMP/mangadb-next.json"
           bash scripts/sync_progress.sh all status "$BRANCH"
           work=$(python -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["has_work"]).lower())' "$RUNNER_TEMP/mangadb-next.json")

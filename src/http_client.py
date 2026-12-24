@@ -8,6 +8,14 @@ from urllib.request import urlopen
 
 RETRYABLE = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 MAX_RETRY_WAIT = 60
+TEMPORARY_FAILURE = 75
+NETWORK_ERRORS = (URLError, TimeoutError, ConnectionError, http.client.IncompleteRead)
+
+
+def stage_exit_code(error):
+    if isinstance(error, HTTPError):
+        return TEMPORARY_FAILURE if error.code in RETRYABLE and error.code != 429 else 1
+    return TEMPORARY_FAILURE if isinstance(error, NETWORK_ERRORS) else 1
 
 
 def retry_delay(error, attempt):
@@ -45,7 +53,7 @@ def download(request, timeout=25, attempts=3, before_attempt=None, on_retry=None
                 raise
             reason = f"HTTP {error.code}"
             error.close()
-        except (URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
+        except NETWORK_ERRORS as error:
             if attempt + 1 >= attempts:
                 raise
             delay = retry_delay(error, attempt)
