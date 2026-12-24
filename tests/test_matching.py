@@ -1,6 +1,7 @@
 import sys
 import tempfile
 import unittest
+from threading import Barrier
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,6 +17,28 @@ class MatchTests(unittest.TestCase):
     title = {"names": ["Orange"], "type": "manga", "year": 2012, "authors": "TAKANO Ichigo"}
     record = {"id": "1", "title": "Orange", "aliases": [], "type": "manga",
               "year": 2012, "authors": ["Ichigo Takano"]}
+
+    def test_metadata_workers_overlap_and_share_provider_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            for identifier in ("1", "2", "3"):
+                write_json(data / "mangadot" / "titles" / identifier / f"{identifier}.json",
+                           {"id": identifier, "url": f"https://example.com/{identifier}", "title": "Orange"})
+            args = SimpleNamespace(data=data, source="mangadot", selected_sources=None, id=[], overrides=None,
+                                   max_minutes=1, limit=2, refresh=False, workers=2, request_interval=0.75)
+            started = Barrier(2, timeout=5)
+
+            def map_title(mapper, title):
+                started.wait()
+                mapper.detail("mangabaka", "1")
+                return {"match_version": MATCH_VERSION, "title": {"id": title["id"]}, "providers": {}}
+
+            with patch.object(Enrichment, "map", map_title), patch("enrich.Api") as api:
+                api.return_value.record.return_value = self.record
+                enrich(args)
+            api.assert_called_once_with(request_interval=0.75)
+            api.return_value.record.assert_called_once_with("mangabaka", "1")
+            self.assertEqual(len(list((data / "metadata/titles/mangadot").glob("*/*.json"))), 2)
 
     def test_metadata_bad_request_defers_record_and_continues_other_sources(self):
         with tempfile.TemporaryDirectory() as directory:

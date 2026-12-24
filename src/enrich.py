@@ -4,6 +4,7 @@ import itertools
 import json
 import re
 import sys
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -13,6 +14,7 @@ from urllib.parse import urljoin
 from http_client import NETWORK_ERRORS, stage_exit_code
 from providers import ATTRIBUTION, Api, anilist_lookup, names, summary
 from scrape import read_json, write_json
+from work_budget import WorkBudget, process_titles
 
 PROVIDERS = ("mangabaka", "kitsu", "mangaupdates")
 READING_SOURCES = ("mangadot", "mangahub", "weebcentral", "mangadex", "manganato")
@@ -239,16 +241,21 @@ class Enrichment:
     def __init__(self, api, data, overrides):
         self.api, self.data, self.overrides = api, data, overrides
         self.malsync_error = None
+        self.cache_locks = [threading.Lock() for _ in range(64)]
+
+    def cache_lock(self, path):
+        return self.cache_locks[hash(path) % len(self.cache_locks)]
 
     def detail(self, provider, identifier):
         if not re.fullmatch(r"[A-Za-z0-9]+", identifier):
             raise ValueError(f"Invalid {provider} ID: {identifier}")
         path = self.data / "metadata" / "providers" / provider / f"{identifier}.json"
-        record = read_json(path, None)
-        if record is None:
-            record = self.api.record(provider, identifier)
-            if record:
-                write_json(path, record)
+        with self.cache_lock(path):
+            record = read_json(path, None)
+            if record is None:
+                record = self.api.record(provider, identifier)
+                if record:
+                    write_json(path, record)
         return record
 
     def search(self, provider, title):
@@ -260,10 +267,11 @@ class Enrichment:
                 continue
             key = hashlib.sha256(query.encode()).hexdigest()
             path = self.data / "metadata" / "search" / provider / key[:2] / f"{key}.json"
-            items = read_json(path, None)
-            if items is None:
-                items = [summary(provider, row) for row in self.api.search(provider, query)]
-                write_json(path, items)
+            with self.cache_lock(path):
+                items = read_json(path, None)
+                if items is None:
+                    items = [summary(provider, row) for row in self.api.search(provider, query)]
+                    write_json(path, items)
             result.update((item["id"], item) for item in items)
         return select(title, result.values())
 
@@ -271,18 +279,20 @@ class Enrichment:
         if not mal or not str(mal).isdecimal():
             return {}, None
         path = self.data / "metadata" / "malsync" / f"{mal}.json"
-        candidates = read_json(path, None)
-        if candidates is None:
-            if self.malsync_error:
-                return {}, self.malsync_error
-            try:
-                payload = self.api.request(f"https://api.malsync.moe/mal/manga/{mal}", missing=True)
-            except (OSError, ValueError, RuntimeError) as error:
-                self.malsync_error = str(error)
-                print(f"MALSync unavailable for this run: {error}", flush=True)
-                return {}, self.malsync_error
-            candidates = malsync_candidates(payload or {})
-            write_json(path, candidates)
+        with self.cache_lock(path):
+            candidates = read_json(path, None)
+            if candidates is None:
+                if self.malsync_error:
+                    return {}, self.malsync_error
+                try:
+                    payload = self.api.request(f"https://api.malsync.moe/mal/manga/{mal}", missing=True,
+                                               pause_on_forbidden=False, pause_on_rate_limit=False)
+                except (OSError, ValueError, RuntimeError) as error:
+                    self.malsync_error = str(error)
+                    print(f"MALSync unavailable for this run: {error}", flush=True)
+                    return {}, self.malsync_error
+                candidates = malsync_candidates(payload or {})
+                write_json(path, candidates)
         authors = [title.get("authors")] + [
             provider["metadata"].get("authors") for provider in result.values() if provider.get("metadata")
         ]
@@ -427,7 +437,8 @@ def link_catalogs(data):
 
 def enrich(args):
     deadline = time.monotonic() + args.max_minutes * 60
-    api = Api()
+    workers = getattr(args, "workers", 1)
+    api = Api(request_interval=getattr(args, "request_interval", 2.0))
     data = args.data
     wanted = set(args.id)
     overrides = read_json(args.overrides, {}) if args.overrides else {}
@@ -449,50 +460,56 @@ def enrich(args):
             streams.append(weeb_titles(weeb, data, wanted, deadline, args.weeb_start_offset or 0, args.weeb_latest_offset))
         else:
             streams.append(saved_source_titles(data, source, wanted))
-    completed = 0
+    budget = WorkBudget(deadline, args.limit)
     seen = set()
-    try:
+
+    def pending_titles():
         for items in itertools.zip_longest(*streams):
             for source, item in zip(selected, items):
-                if item is None:
-                    continue
-                identifier = item["id"]
-                seen.add(identifier)
-                if time.monotonic() >= deadline or (args.limit and completed >= args.limit):
-                    return
-                path = mapping_path(data, source, identifier)
-                failure = data / "metadata" / "failures" / source / identifier[:2] / f"{identifier}.json"
-                refresh = args.refresh or (source == "weebcentral" and args.weeb_latest_offset is not None)
-                existing = read_json(path, {})
-                previous_failure = read_json(failure, {})
-                if not refresh:
-                    if previous_failure.get("attempts", 0) >= 3:
-                        continue
-                    if existing.get("match_version") == MATCH_VERSION and not previous_failure and (
-                            not existing.get("reading_candidates_error") or existing.get("reading_candidates_attempts", 0) >= 3):
-                        continue
-                try:
-                    title = weeb_title(weeb, data, item, refresh) if source == "weebcentral" and weeb else item
-                    mapping = enrichment.map(title)
-                    if mapping.get("reading_candidates_error"):
-                        mapping["reading_candidates_attempts"] = existing.get("reading_candidates_attempts", 0) + 1
-                    write_json(path, mapping)
-                    failure.unlink(missing_ok=True)
-                    statuses = ", ".join(f"{name}={value['status']}" for name, value in mapping["providers"].items())
-                    print(f"{source}:{identifier} {statuses}", flush=True)
-                except (ValueError, KeyError, TypeError, HTTPError) as error:
-                    if isinstance(error, HTTPError) and error.code != 400:
-                        raise
-                    message = str(error)
-                    if isinstance(error, HTTPError):
-                        message = f"{message} at {error.geturl()}"
-                    write_json(failure, {"source": source, "id": identifier, "error": message,
-                                         "attempts": (0 if refresh else previous_failure.get("attempts", 0)) + 1})
-                    print(f"Metadata record {source}:{identifier} deferred: {message}", flush=True)
-                completed += 1
+                if item is not None:
+                    seen.add(item["id"])
+                    yield source, item
+
+    def collect(entry):
+        source, item = entry
+        identifier = item["id"]
+        path = mapping_path(data, source, identifier)
+        failure = data / "metadata" / "failures" / source / identifier[:2] / f"{identifier}.json"
+        refresh = args.refresh or (source == "weebcentral" and args.weeb_latest_offset is not None)
+        existing = read_json(path, {})
+        previous_failure = read_json(failure, {})
+        if not refresh:
+            if previous_failure.get("attempts", 0) >= 3:
+                return
+            if existing.get("match_version") == MATCH_VERSION and not previous_failure and (
+                    not existing.get("reading_candidates_error") or existing.get("reading_candidates_attempts", 0) >= 3):
+                return
+        if not budget.reserve():
+            return
+        try:
+            title = weeb_title(weeb, data, item, refresh) if source == "weebcentral" and weeb else item
+            mapping = enrichment.map(title)
+            if mapping.get("reading_candidates_error"):
+                mapping["reading_candidates_attempts"] = existing.get("reading_candidates_attempts", 0) + 1
+            write_json(path, mapping)
+            failure.unlink(missing_ok=True)
+            statuses = ", ".join(f"{name}={value['status']}" for name, value in mapping["providers"].items())
+            print(f"{source}:{identifier} {statuses}", flush=True)
+        except (ValueError, KeyError, TypeError, HTTPError) as error:
+            if isinstance(error, HTTPError) and error.code != 400:
+                raise
+            message = str(error)
+            if isinstance(error, HTTPError):
+                message = f"{message} at {error.geturl()}"
+            write_json(failure, {"source": source, "id": identifier, "error": message,
+                                 "attempts": (0 if refresh else previous_failure.get("attempts", 0)) + 1})
+            print(f"Metadata record {source}:{identifier} deferred: {message}", flush=True)
+
+    try:
+        process_titles(pending_titles(), collect, budget, 1 if live_weeb else workers)
     finally:
         link_catalogs(data)
-    if wanted - seen:
+    if budget.available() and wanted - seen:
         raise RuntimeError(f"Requested title IDs are missing from the selected catalog: {', '.join(sorted(wanted - seen))}")
 
 
@@ -508,6 +525,8 @@ def main():
     parser.add_argument("--id", action="append", default=[])
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--max-minutes", type=int, default=90)
+    parser.add_argument("--workers", type=int, choices=range(1, 5), default=1)
+    parser.add_argument("--request-interval", type=float, default=2.0)
     parser.add_argument("--refresh", action="store_true", help="Reprocess existing title mappings.")
     parser.add_argument("--overrides", type=Path)
     parser.add_argument("--anilist-id", type=int, help="Print one AniList record without writing it to the dataset.")
@@ -515,6 +534,8 @@ def main():
     args = parser.parse_args()
     if args.limit < 0 or args.max_minutes <= 0 or any(not re.fullmatch(r"[A-Za-z0-9_.-]+", identifier) or identifier in {".", ".."} for identifier in args.id):
         parser.error("Use valid title IDs, a nonnegative limit, and a positive time budget.")
+    if not 0.5 <= args.request_interval <= 10:
+        parser.error("Request interval must be between 0.5 and 10 seconds.")
     if args.id and args.source == "all":
         parser.error("--id requires a single --source.")
     if args.selected_sources and (args.source != "all" or args.id):

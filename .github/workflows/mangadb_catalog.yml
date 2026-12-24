@@ -168,7 +168,7 @@ jobs:
               if (( ${#selected[@]} )); then args+=(--selected-sources "${selected[@]}"); fi
               if [[ -n "$WEEB_LATEST_OFFSET" ]]; then args+=(--weeb-latest-offset "$WEEB_LATEST_OFFSET"); fi
               if [[ -f mapping-overrides.json ]]; then args+=(--overrides mapping-overrides.json); fi
-              python src/enrich.py --source "$SOURCE" "${args[@]}"
+              python src/enrich.py --source "$SOURCE" --workers "$WORKERS" --request-interval "$REQUEST_INTERVAL" "${args[@]}"
             else
               python src/reader_sources.py --source "$SOURCE" --stage "$MODE" --workers "$WORKERS" --request-interval "$REQUEST_INTERVAL" "${args[@]}"
             fi

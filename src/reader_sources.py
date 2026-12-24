@@ -3,10 +3,8 @@ import argparse
 import json
 import re
 import sys
-import threading
 import time
 import xml.etree.ElementTree as ET
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError
@@ -18,6 +16,7 @@ from http_client import NETWORK_ERRORS, stage_exit_code
 from providers import Api, names
 from scrape import read_json, write_json
 from weebcentral import WeebCentral, site_link
+from work_budget import WorkBudget, process_titles
 import dot_hub
 
 # Comix and ComicK adapters remain available for future use, but are not active crawl targets.
@@ -590,66 +589,6 @@ def catalog_weeb(api, data, deadline, limit, refresh=False):
         write_json(path, state)
         count += 1
         print(f"WeebCentral search offset {offset}: {len(rows)} rows, {len(state['titles'])} unique IDs", flush=True)
-
-
-class WorkBudget:
-    def __init__(self, deadline, limit):
-        self.deadline = deadline
-        self.limit = limit
-        self.count = 0
-        self.stopped = False
-        self.lock = threading.Lock()
-
-    def available(self):
-        with self.lock:
-            return not self.stopped and time.monotonic() < self.deadline and (not self.limit or self.count < self.limit)
-
-    def reserve(self):
-        with self.lock:
-            if self.stopped or time.monotonic() >= self.deadline or (self.limit and self.count >= self.limit):
-                return False
-            self.count += 1
-            return True
-
-    def stop(self):
-        with self.lock:
-            self.stopped = True
-
-
-def process_titles(items, process, budget, workers):
-    """Keep only a bounded number of independent title operations in flight."""
-    if workers == 1:
-        for item in items:
-            if not budget.available():
-                break
-            process(item)
-        return
-    items = iter(items)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = set()
-
-        def submit_next():
-            if budget.available():
-                try:
-                    item = next(items)
-                except StopIteration:
-                    return
-                pending.add(pool.submit(process, item))
-
-        for _ in range(workers):
-            submit_next()
-        try:
-            while pending:
-                completed, pending = wait(pending, return_when=FIRST_COMPLETED)
-                for future in completed:
-                    future.result()
-                for _ in completed:
-                    submit_next()
-        except BaseException:
-            budget.stop()
-            for future in pending:
-                future.cancel()
-            raise
 
 
 def catalog_details(api, source, data, deadline, limit, wanted, refresh=False, workers=1):

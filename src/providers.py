@@ -63,7 +63,7 @@ class Api:
             self.next_request = max(self.next_request, time.monotonic() + delay)
 
     def request(self, url, *, params=None, payload=None, accept="application/json", missing=False, referer=None,
-                pause_on_forbidden=True):
+                pause_on_forbidden=True, pause_on_rate_limit=True):
         if params:
             url += "?" + urlencode(params)
         headers = {"Accept": accept, "User-Agent": "NekoMangaMetadata/1.0"}
@@ -85,7 +85,8 @@ class Api:
             except (ValueError, UnicodeError) as error:
                 raise RuntimeError(f"Unexpected non-JSON response from {url}") from error
         except HTTPError as error:
-            if self.request_interval is not None and (error.code == 429 or (error.code == 403 and pause_on_forbidden)):
+            if self.request_interval is not None and (
+                    (error.code == 429 and pause_on_rate_limit) or (error.code == 403 and pause_on_forbidden)):
                 print(f"Source requests paused: HTTP {error.code} at {error.geturl()}", flush=True)
                 self._paused.set()
             if missing and error.code == 404:
