@@ -17,6 +17,8 @@ from scrape import read_json, write_json
 from work_budget import WorkBudget, process_titles
 
 PROVIDERS = ("mangabaka", "kitsu", "mangaupdates")
+# This exact Kitsu search repeatedly returns HTTP 403 in GitHub Actions.
+KITSU_FORBIDDEN_QUERY = "Система Бакэнэко; 化け猫システム; Cat Monster System"
 READING_SOURCES = ("mangadot", "mangahub", "weebcentral", "mangadex", "manganato")
 MATCH_VERSION = 4
 FORMAT = {"manga", "manhwa", "manhua", "novel", "oneshot", "doujinshi", "oel", "comic"}
@@ -262,7 +264,10 @@ class Enrichment:
         # Cache candidate summaries separately from full records and share them across both catalogs.
         result = {}
         queries = {normal(name): clean_title(name) for name in reversed(title["names"])}
-        for query in list(reversed(queries.values()))[:3]:
+        selected_queries = list(reversed(queries.values()))[:3]
+        if provider == "kitsu" and KITSU_FORBIDDEN_QUERY in selected_queries:
+            return {"status": "deferred", "reason": "search_forbidden"}
+        for query in selected_queries:
             if not query:
                 continue
             key = hashlib.sha256(query.encode()).hexdigest()

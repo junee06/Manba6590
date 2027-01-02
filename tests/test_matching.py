@@ -14,6 +14,15 @@ from scrape import read_json, write_json
 
 
 class MatchTests(unittest.TestCase):
+    def test_known_forbidden_kitsu_search_is_deferred(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("enrich.Api") as api:
+                mapper = Enrichment(api.return_value, Path(directory), {})
+                title = {"names": ["Система Бакэнэко; 化け猫システム; Cat Monster System"]}
+                self.assertEqual(mapper.search("kitsu", title),
+                                 {"status": "deferred", "reason": "search_forbidden"})
+                api.return_value.search.assert_not_called()
+
     title = {"names": ["Orange"], "type": "manga", "year": 2012, "authors": "TAKANO Ichigo"}
     record = {"id": "1", "title": "Orange", "aliases": [], "type": "manga",
               "year": 2012, "authors": ["Ichigo Takano"]}
